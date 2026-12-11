@@ -1,0 +1,52 @@
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Legacy PHP reference directory (excluded from repository)
+/iqbill
+/iqbill/
+
+# Environment & Secret files (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Databases & Encrypted Backup Archives
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.db
+*.iqb
+*.rsc
+
+# Application runtime storage
+/storage/app/*
+!/storage/app/.gitignore
+/storage/logs/*
+!/storage/logs/.gitignore
+/storage/framework/sessions/
+
+# Rust & Cargo build artifacts
+/target
+/target-*
+/.cargo/config.local.toml
+
+# Frontend dependencies & build outputs
+/node_modules
+/public/build
+/public/hot
+/bootstrap/ssr
+/.vite
+
+# Editor / Agent local directories
+/.codex
+/.cursor/
+/.idea
+/.nova
+/.vscode
+/.zed

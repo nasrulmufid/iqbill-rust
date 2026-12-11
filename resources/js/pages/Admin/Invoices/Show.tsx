@@ -1,0 +1,220 @@
+import { Link, router, usePage } from '@inertiajs/react';
+import StatusBadge from '../../../components/StatusBadge';
+import AppLayout, { notifyCopy } from '../../../layouts/AppLayout';
+import type { SharedProps } from '../../../types';
+
+type InvoiceDetail = {
+    id: number;
+    invoice_number: string;
+    public_token: string;
+    billing_period_start: string;
+    billing_period_end: string;
+    subtotal: string;
+    tax_amount: string;
+    gateway_fee_charged: string;
+    total_amount: string;
+    status: string;
+    due_date: string;
+    paid_at: string | null;
+    cancelled_reason: string | null;
+    smart_payment_url: string;
+};
+
+type PaymentRow = {
+    id: number;
+    attempt_number: number;
+    payment_code: string;
+    gateway: string;
+    amount: string;
+    gateway_fee: string;
+    net_amount: string;
+    status: string;
+    paid_at: string | null;
+};
+
+type Props = {
+    invoice: InvoiceDetail;
+    customer: {
+        id: number;
+        customer_code: string;
+        full_name: string;
+        phone_whatsapp: string;
+        installation_address: string;
+    };
+    subscription: {
+        id: number;
+        service_username: string;
+        status: string;
+        next_billing_date: string;
+        package_name: string;
+        router_name: string;
+    };
+    payments: PaymentRow[];
+};
+
+export default function InvoiceShow({ invoice, customer, subscription, payments }: Props) {
+    const { auth } = usePage<SharedProps>().props;
+    const canMarkPaid =
+        (auth.user?.role === 'super_admin' || auth.user?.role === 'finance') &&
+        invoice.status !== 'paid' &&
+        invoice.status !== 'cancelled';
+
+    const handleManualPayment = () => {
+        if (
+            window.confirm(
+                `Record manual cash payment for ${invoice.invoice_number} (Rp ${Number(invoice.total_amount).toLocaleString('id-ID')})?`,
+            )
+        ) {
+            router.post(`/admin/invoices/${invoice.id}/manual-payment`);
+        }
+    };
+
+    return (
+        <AppLayout
+            title={invoice.invoice_number}
+            subtitle={`Billing Period: ${invoice.billing_period_start} → ${invoice.billing_period_end}`}
+            actions={
+                <div className="flex items-center gap-2">
+                    <Link
+                        href="/admin/invoices"
+                        className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700"
+                    >
+                        ← Back to Invoices
+                    </Link>
+                    <button
+                        type="button"
+                        onClick={() =>
+                            void navigator.clipboard
+                                .writeText(invoice.smart_payment_url)
+                                .then(() => notifyCopy('Smart Payment Link copied!'))
+                        }
+                        className="rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-2 text-xs font-semibold text-indigo-700 cursor-pointer"
+                    >
+                        Copy Smart Pay Link
+                    </button>
+                    {canMarkPaid && (
+                        <button
+                            type="button"
+                            onClick={handleManualPayment}
+                            className="rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white shadow-sm cursor-pointer"
+                        >
+                            Mark Paid (Cash)
+                        </button>
+                    )}
+                </div>
+            }
+        >
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm space-y-3">
+                    <div className="flex items-center justify-between">
+                        <h2 className="text-sm font-semibold text-slate-900">Invoice Summary</h2>
+                        <StatusBadge status={invoice.status} />
+                    </div>
+                    <dl className="space-y-2 text-sm">
+                        <div className="flex justify-between">
+                            <dt className="text-slate-500">Subtotal</dt>
+                            <dd className="font-medium">Rp {Number(invoice.subtotal).toLocaleString('id-ID')}</dd>
+                        </div>
+                        <div className="flex justify-between">
+                            <dt className="text-slate-500">Tax</dt>
+                            <dd className="font-medium">Rp {Number(invoice.tax_amount).toLocaleString('id-ID')}</dd>
+                        </div>
+                        <div className="flex justify-between">
+                            <dt className="text-slate-500">Gateway Fee</dt>
+                            <dd className="font-medium">
+                                Rp {Number(invoice.gateway_fee_charged).toLocaleString('id-ID')}
+                            </dd>
+                        </div>
+                        <div className="flex justify-between border-t border-slate-100 pt-2 text-base font-bold">
+                            <dt>Total</dt>
+                            <dd className="text-emerald-700">
+                                Rp {Number(invoice.total_amount).toLocaleString('id-ID')}
+                            </dd>
+                        </div>
+                        <div className="flex justify-between text-xs pt-1">
+                            <dt className="text-slate-500">Due Date</dt>
+                            <dd className="font-mono">{invoice.due_date}</dd>
+                        </div>
+                        {invoice.paid_at && (
+                            <div className="flex justify-between text-xs">
+                                <dt className="text-slate-500">Paid At</dt>
+                                <dd className="font-mono">{invoice.paid_at}</dd>
+                            </div>
+                        )}
+                    </dl>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm space-y-2">
+                    <h2 className="text-sm font-semibold text-slate-900">Customer</h2>
+                    <Link
+                        href={`/admin/customers/${customer.id}`}
+                        className="text-sm font-semibold text-emerald-700 hover:underline"
+                    >
+                        {customer.full_name}
+                    </Link>
+                    <p className="text-xs font-mono text-slate-500">{customer.customer_code}</p>
+                    <p className="text-xs text-slate-600">{customer.phone_whatsapp}</p>
+                    <p className="text-xs text-slate-600">{customer.installation_address}</p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm space-y-2">
+                    <div className="flex items-center justify-between">
+                        <h2 className="text-sm font-semibold text-slate-900">Subscription</h2>
+                        <StatusBadge status={subscription.status} />
+                    </div>
+                    <p className="text-sm font-medium text-slate-900">{subscription.package_name}</p>
+                    <p className="text-xs font-mono text-slate-600">PPPoE: {subscription.service_username}</p>
+                    <p className="text-xs text-slate-600">Router: {subscription.router_name}</p>
+                    <p className="text-xs text-slate-600">
+                        Active Until: <span className="font-mono">{subscription.next_billing_date}</span>
+                    </p>
+                </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200">
+                    <h2 className="text-sm font-semibold text-slate-900">Payment Attempts</h2>
+                </div>
+                <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-200 text-sm">
+                        <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                                <th className="px-4 py-3">#</th>
+                                <th className="px-4 py-3">Payment Code</th>
+                                <th className="px-4 py-3">Channel</th>
+                                <th className="px-4 py-3">Amount</th>
+                                <th className="px-4 py-3">Status</th>
+                                <th className="px-4 py-3">Paid At</th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                            {payments.map((p) => (
+                                <tr key={p.id}>
+                                    <td className="px-4 py-3 text-xs text-slate-500">{p.attempt_number}</td>
+                                    <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900">
+                                        {p.payment_code}
+                                    </td>
+                                    <td className="px-4 py-3 text-xs text-slate-600">{p.gateway}</td>
+                                    <td className="px-4 py-3 font-medium">
+                                        Rp {Number(p.amount).toLocaleString('id-ID')}
+                                    </td>
+                                    <td className="px-4 py-3">
+                                        <StatusBadge status={p.status} />
+                                    </td>
+                                    <td className="px-4 py-3 font-mono text-xs text-slate-600">{p.paid_at ?? '—'}</td>
+                                </tr>
+                            ))}
+                            {payments.length === 0 && (
+                                <tr>
+                                    <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-500">
+                                        No payment attempts recorded yet.
+                                    </td>
+                                </tr>
+                            )}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </AppLayout>
+    );
+}

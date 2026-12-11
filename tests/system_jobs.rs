@@ -1,0 +1,350 @@
+use app::actions::billing;
+use app::console;
+use app::jobs::{
+    MikrotikProvisioningJob, QueueWorkerHeartbeatJob, SendTelegramNotificationJob,
+    SendWhatsAppNotificationJob,
+};
+use app::models::{
+    AuditLog, CompanySetting, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package,
+    Subscription, SubscriptionStatus, SystemBackup, User, UserRole,
+};
+use app::seeders;
+use laravel::http::client;
+use laravel::model::{create, update};
+use laravel::queue;
+use laravel::testing::prelude::*;
+
+#[laravel::test]
+async fn super_admin_can_manage_users_and_cannot_deactivate_self(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = User::factory().super_admin().create().await?;
+    let finance = User::factory().finance().create().await?;
+
+    // Finance cannot access user management
+    app.get("/admin/users")
+        .acting_as(&finance)
+        .await
+        .assert_forbidden();
+
+    app.get("/admin/users")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Users/Index");
+
+    // Create a NOC staff account
+    app.post("/admin/users")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Rudi Teknisi",
+            "email": "rudi@iqbill.test",
+            "username": "rudinoc",
+            "phone": "08123400001",
+            "role": "noc",
+            "password": "secretpassword123",
+            "is_active": true,
+            "must_change_password": false
+        }))
+        .await
+        .assert_redirect();
+
+    let created = User::query()
+        .filter(User::email.eq("rudi@iqbill.test"))
+        .first()
+        .await?
+        .expect("created user");
+    assert_eq!(created.role, UserRole::Noc);
+    assert!(created.is_active);
+
+    // Toggle active status
+    app.patch(format!("/admin/users/{}/toggle", created.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+    assert!(!User::find_or_fail(created.id).await?.is_active);
+
+    // Self-toggle and self-delete are blocked
+    app.patch(format!("/admin/users/{}/toggle", admin.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+    assert!(User::find_or_fail(admin.id).await?.is_active);
+
+    app.delete(format!("/admin/users/{}", admin.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+    assert!(User::find(admin.id).await?.is_some());
+
+    // Delete created user
+    app.delete(format!("/admin/users/{}", created.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+    assert!(User::find(created.id).await?.is_none());
+
+    assert!(AuditLog::query().count().await? >= 3);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn monitoring_metrics_and_worker_heartbeat_job(app: Application) -> laravel::Result<()> {
+    let noc = User::factory().noc().create().await?;
+    let customer = User::factory().customer().create().await?;
+
+    // Customer cannot access monitoring or metrics API
+    app.get("/admin/monitoring")
+        .acting_as(&customer)
+        .await
+        .assert_forbidden();
+    app.get("/api/admin/metrics")
+        .acting_as(&customer)
+        .await
+        .assert_forbidden();
+
+    app.get("/admin/monitoring")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Monitoring/Index");
+
+    // Ping worker dispatches QueueWorkerHeartbeatJob
+    {
+        let q = queue::fake();
+        app.post("/admin/monitoring/ping-worker")
+            .acting_as(&noc)
+            .await
+            .assert_redirect();
+        q.assert_pushed::<QueueWorkerHeartbeatJob>();
+    }
+
+    // Running job updates cached heartbeat visible via /api/admin/metrics
+    app.job(QueueWorkerHeartbeatJob).await.assert_succeeded();
+
+    app.get("/api/admin/metrics")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .assert_json_path("database_ok", true)
+        .assert_json_path("queue_worker.status", "healthy");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn encrypted_system_backup_passphrase_restore_and_telegram_delivery(
+    app: Application,
+) -> laravel::Result<()> {
+    app.seed(seeders::notification_templates).await;
+    let admin = User::factory().super_admin().create().await?;
+
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        company_name: "IQ Bill Original Net",
+        telegram_enabled: true,
+        telegram_bot_token_encrypted: Some("8888:BACKUPBOT"),
+        telegram_chat_id: Some("-100555666".to_string()),
+    })
+    .await?;
+
+    app.get("/admin/system-backups")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/SystemBackups/Index");
+
+    // Create passphrase-protected full backup
+    app.post("/admin/system-backups")
+        .acting_as(&admin)
+        .json(json!({
+            "scope": "full",
+            "passphrase": "my-vault-password",
+            "notes": "Fase 5 verification snapshot"
+        }))
+        .await
+        .assert_redirect();
+
+    let backup = SystemBackup::query()
+        .order_by(SystemBackup::id.desc())
+        .first()
+        .await?
+        .expect("backup created");
+    assert_eq!(backup.scope, "full");
+    assert!(backup.file_size_bytes > 0);
+
+    // Download verifies envelope is encrypted and does not leak plaintext company name
+    let dl = app
+        .get(format!("/admin/system-backups/{}/download", backup.id))
+        .acting_as(&admin)
+        .await;
+    dl.assert_ok();
+    let body = dl.text();
+    assert!(body.contains("AES-256-AUTHENTICATED"));
+    assert!(!body.contains("IQ Bill Original Net"));
+
+    // Change company name, verify wrong passphrase fails restore
+    update!(settings {
+        company_name: "Temporary Changed Name",
+    })
+    .await?;
+
+    app.post(format!("/admin/system-backups/{}/restore", backup.id))
+        .acting_as(&admin)
+        .json(json!({ "passphrase": "wrong-password" }))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        CompanySetting::current().await?.company_name,
+        "Temporary Changed Name"
+    );
+
+    // Correct passphrase restores original company name
+    app.post(format!("/admin/system-backups/{}/restore", backup.id))
+        .acting_as(&admin)
+        .json(json!({ "passphrase": "my-vault-password" }))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        CompanySetting::current().await?.company_name,
+        "IQ Bill Original Net"
+    );
+
+    // Send archive to Telegram
+    let http = client::fake().with(
+        "api.telegram.org/*",
+        json!({ "ok": true, "result": { "message_id": 77 } }),
+    );
+    app.post(format!("/admin/system-backups/{}/send-telegram", backup.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+    http.assert_sent_count(1);
+    assert!(
+        SystemBackup::find_or_fail(backup.id)
+            .await?
+            .telegram_sent_at
+            .is_some()
+    );
+
+    // Update schedule & run-now
+    app.put("/admin/system-backups/schedule")
+        .acting_as(&admin)
+        .json(json!({
+            "auto_backup_enabled": true,
+            "auto_backup_scope": "config",
+            "auto_backup_schedule": "daily",
+            "auto_backup_time": "03:00",
+            "auto_backup_day_of_week": 1,
+            "auto_backup_day_of_month": 1,
+            "auto_backup_retention_count": 7,
+            "auto_backup_send_telegram": false
+        }))
+        .await
+        .assert_redirect();
+
+    app.post("/admin/system-backups/run-now")
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+
+    // Clean up all backup files created during test
+    for b in SystemBackup::all().await? {
+        app.delete(format!("/admin/system-backups/{}", b.id))
+            .acting_as(&admin)
+            .await
+            .assert_redirect();
+    }
+    assert_eq!(SystemBackup::query().count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn scheduled_billing_logic_and_queued_jobs(app: Application) -> laravel::Result<()> {
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        default_due_days: 7,
+        grace_period_days: 2,
+        telegram_enabled: true,
+        telegram_bot_token_encrypted: Some("7777:ALERTBOT"),
+        telegram_chat_id: Some("-100111222".to_string()),
+    })
+    .await?;
+
+    let today = billing::today_jakarta();
+    let customer = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+
+    // 1. Active sub with next_billing_date due soon -> generate_due_invoices creates 1 invoice
+    let sub_due = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        next_billing_date: billing::add_days(today, 2),
+    })
+    .await?;
+
+    let generated = console::billing::generate_due_invoices().await?;
+    assert_eq!(generated, 1);
+
+    // 2. Overdue invoice past grace period -> isolate_overdue_subscriptions isolates + queues jobs
+    let mut inv = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub_due.id))
+        .first()
+        .await?
+        .expect("generated invoice");
+    update!(inv {
+        due_date: billing::add_days(today, -5),
+    })
+    .await?;
+
+    {
+        let q = queue::fake();
+        let isolated = console::billing::isolate_overdue_subscriptions().await?;
+        assert_eq!(isolated, 1);
+
+        let updated_sub = Subscription::find_or_fail(sub_due.id).await?;
+        assert_eq!(updated_sub.status, SubscriptionStatus::Isolated);
+        assert_eq!(updated_sub.mikrotik_pending_action.as_deref(), Some("isolate"));
+
+        q.assert_pushed_where::<MikrotikProvisioningJob>(|job| {
+            job.subscription_id == sub_due.id && job.action == "isolate"
+        });
+        q.assert_pushed_where::<SendWhatsAppNotificationJob>(|job| {
+            job.customer_id == customer.id && job.template_key == "service_isolated"
+        });
+    }
+
+    // 3. Reminder dispatcher for invoice due today
+    update!(inv {
+        due_date: today,
+        status: InvoiceStatus::Unpaid,
+    })
+    .await?;
+    {
+        let q = queue::fake();
+        let reminded = console::billing::send_due_reminders().await?;
+        assert_eq!(reminded, 1);
+        q.assert_pushed_where::<SendWhatsAppNotificationJob>(|job| {
+            job.invoice_id == Some(inv.id) && job.template_key == "invoice_due_today"
+        });
+    }
+
+    // 4. Direct execution of SendTelegramNotificationJob
+    let http = client::fake().with("api.telegram.org/*", json!({ "ok": true }));
+    app.job(SendTelegramNotificationJob {
+        message: "Test scheduled alert".to_string(),
+    })
+    .await
+    .assert_succeeded();
+    http.assert_sent_count(1);
+
+    Ok(())
+}

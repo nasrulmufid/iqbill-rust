@@ -1,0 +1,65 @@
+@import 'tailwindcss';
+
+@source '../js';
+
+@source not '../../src';
+@source not '../../storage';
+@source not '../../target';
+@source not '../../iqbill';
+
+@theme {
+    --font-sans:
+        'Inter', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol',
+        'Noto Color Emoji';
+    --font-serif: ui-serif, Georgia, serif;
+}
+
+@layer base {
+    body {
+        font-family: var(--font-sans);
+        background-color: #f8fafc;
+        color: #1e293b;
+        -webkit-font-smoothing: antialiased;
+    }
+
+    input[type='text'],
+    input[type='email'],
+    input[type='password'],
+    input[type='number'],
+    input[type='search'],
+    input[type='url'],
+    input[type='date'],
+    select,
+    textarea {
+        border-color: #cbd5e1;
+        transition:
+            border-color 150ms ease,
+            box-shadow 150ms ease,
+            background-color 150ms ease;
+    }
+
+    input[type='text']:focus,
+    input[type='email']:focus,
+    input[type='password']:focus,
+    input[type='number']:focus,
+    input[type='search']:focus,
+    input[type='url']:focus,
+    input[type='date']:focus,
+    select:focus,
+    textarea:focus {
+        outline: none;
+        border-color: #6366f1;
+        box-shadow: 0 0 0 3px rgb(99 102 241 / 0.16);
+    }
+
+    input[type='checkbox'],
+    input[type='radio'] {
+        accent-color: #4f46e5;
+    }
+}
+
+@media print {
+    .no-print {
+        display: none !important;
+    }
+}
