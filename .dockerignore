@@ -1,0 +1,42 @@
+.git
+.github
+.agents
+.idea
+.vscode
+.env
+.env.*
+!.env.example
+
+# Legacy PHP reference directory (never include in Docker context)
+iqbill
+iqbill/**
+
+# Build artifacts & local dependencies
+target
+node_modules
+public/build
+public/hot
+public/storage
+bootstrap/ssr
+
+# Runtime storage, local databases & encrypted backups
+storage/app/*
+storage/logs/*
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.db
+*.iqb
+*.rsc
+
+# Tests, logs & local scripts
+tests
+*.log
+npm-debug.log*
+yarn-error.log*
+iqbill.sh
+README.md
+AGENTS.md
+CLAUDE.md

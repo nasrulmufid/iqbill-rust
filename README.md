@@ -11,9 +11,11 @@ Seluruh aplikasi dikompilasi menjadi **satu binary native Rust** yang ringan, am
 1. [Fitur Utama](#fitur-utama)
 2. [Tech Stack & Struktur Proyek](#tech-stack--struktur-proyek)
 3. [Prasyarat Sistem](#prasyarat-sistem)
-4. [Instalasi & Menjalankan di Lokal (Development)](#instalasi--menjalankan-di-lokal-development)
-5. [Daftar Perintah CLI (`laravel` / Binary)](#daftar-perintah-cli-laravel--binary)
-6. [Panduan Lengkap Deployment Production](#panduan-lengkap-deployment-production)
+4. [Instalasi Cepat di Linux (Easy Install Interaktif `iqbill.sh`)](#instalasi-cepat-di-linux-easy-install-interaktif-iqbillsh)
+5. [Deployment Menggunakan Docker & Docker Compose](#deployment-menggunakan-docker--docker-compose)
+6. [Instalasi & Menjalankan di Lokal (Development)](#instalasi--menjalankan-di-lokal-development)
+7. [Daftar Perintah CLI (`laravel` / Binary)](#daftar-perintah-cli-laravel--binary)
+8. [Panduan Lengkap Deployment Bare-Metal / Systemd](#panduan-lengkap-deployment-production)
    - [1. Build Binary Release & Aset Frontend](#1-build-binary-release--aset-frontend)
    - [2. Struktur Direktori di Server Produksi](#2-struktur-direktori-di-server-produksi)
    - [3. Konfigurasi `.env` Production](#3-konfigurasi-env-production)
@@ -24,8 +26,8 @@ Seluruh aplikasi dikompilasi menjadi **satu binary native Rust** yang ringan, am
    - [8. Menjalankan Go-WhatsApp (GOWA v8+)](#8-menjalankan-go-whatsapp-gowa-v8)
    - [9. Konfigurasi Webhook Sumopod QRIS](#9-konfigurasi-webhook-sumopod-qris)
    - [10. Prosedur Update Release & Backup/Restore (`.iqb`)](#10-prosedur-update-release--backuprestore-iqb)
-7. [Keamanan & Checklist Sebelum Push ke GitHub](#keamanan--checklist-sebelum-push-ke-github)
-8. [Pengujian & Kualitas Kode](#pengujian--kualitas-kode)
+9. [Keamanan & Checklist Sebelum Push ke GitHub](#keamanan--checklist-sebelum-push-ke-github)
+10. [Pengujian & Kualitas Kode](#pengujian--kualitas-kode)
 
 ---
 
@@ -80,6 +82,12 @@ Seluruh aplikasi dikompilasi menjadi **satu binary native Rust** yang ringan, am
 ```text
 .
 ├── Cargo.toml                 # Dependensi & konfigurasi crate Rust
+├── Dockerfile                 # Multi-stage Docker build (Node Vite Plus + Rust release + Debian slim)
+├── docker-compose.yml         # Stack produksi Docker (app, queue, scheduler, gowa)
+├── .dockerignore              # Pengecualian file sensitif & artefak lokal dari Docker build context
+├── docker/
+│   └── entrypoint.sh          # Entrypoint multi-role container (app, queue, scheduler)
+├── iqbill.sh                  # Easy Installer & Operations Manager Linux interaktif
 ├── package.json               # Dependensi frontend & skrip Vite Plus
 ├── vite.config.ts             # Konfigurasi bundler, linter, formatter Vite Plus
 ├── .env.example               # Template konfigurasi environment (tersamarkan)
@@ -126,6 +134,150 @@ Seluruh aplikasi dikompilasi menjadi **satu binary native Rust** yang ringan, am
     irm https://laravel.com/rust/install.ps1 | iex
     ```
   *(Jika `laravel` CLI tidak diinstal, seluruh perintah `laravel <cmd>` di bawah dapat dijalankan menggunakan `cargo run -- <cmd>` pada tahap development atau `./iqbil-rust <cmd>` pada binary produksi).*
+
+---
+
+## Instalasi Cepat di Linux (Easy Install Interaktif `iqbill.sh`)
+
+Cara termudah untuk men-deploy **IQ Bill (Laravel for Rust)** di VPS / Server Linux (**Ubuntu, Debian, CentOS, RHEL, Rocky Linux, AlmaLinux, Fedora** — `amd64` & `arm64`) adalah menggunakan skrip interaktif [`iqbill.sh`](iqbill.sh).
+
+### Fitur Utama `iqbill.sh`
+- **Live Status Panel:** Langsung menampilkan status aplikasi (`● ACTIVE` / `◐ PARTIAL` / `○ INACTIVE`), status Docker, port HTTP & Go-WhatsApp yang sedang digunakan, URL aplikasi, hasil probe healthcheck `/up`, dan status 4 container (`app`, `queue`, `scheduler`, `gowa`).
+- **Auto-Install Dependensi & Docker Engine:** Otomatis mendeteksi distro OS, menginstal paket prasyarat (`curl`, `git`, `openssl`, `iproute2`, dll.), serta memasang **Docker Engine, Buildx, & Docker Compose v2** resmi jika belum terpasang.
+- **Custom Port & Cek Bentrok Port:** Bebas memilih custom port HTTP web (`APP_PORT`) dan port loopback Go-WhatsApp (`GOWA_HOST_PORT`), lengkap dengan deteksi port terpakai dan opsi **Change Custom Port** kapan saja tanpa rebuild image.
+- **Auto-Generate Secret Aman:** Menghasilkan `APP_KEY` unik (`base64:...`), password awal Super Admin, dan password Basic Auth Go-WhatsApp secara acak kriptografis (`chmod 600 .env`).
+- **Multi-Instance Terisolasi:** Dapat menjalankan beberapa instance IQ Bill di satu server (misalnya `iqbill_cabang1`, `iqbill_cabang2`) dengan container, volume, cookie, dan port terpisah.
+- **Manajemen Operasional Lengkap:** Start, stop, restart, update & rebuild (`git pull`), streaming logs per service, sinkronisasi GOWA, hot backup SQLite + `.iqb`, hingga uninstaller aman dengan backup otomatis sebelum menghapus volume.
+
+### Menjalankan Menu Interaktif
+```bash
+git clone https://github.com/nasrulmufid/iqbill-rust.git /opt/iqbill
+cd /opt/iqbill
+chmod +x iqbill.sh
+sudo bash iqbill.sh
+```
+
+Atau jalankan langsung menggunakan subcommand CLI:
+
+```bash
+# 1. Install otomatis (cek OS -> install dependensi & Docker -> custom port -> build & deploy)
+sudo bash iqbill.sh install
+
+# Install dengan custom port langsung
+sudo bash iqbill.sh install --port 8090 --gowa-port 3001
+
+# Install instance ke-2 di server yang sama (multi-instance)
+sudo bash iqbill.sh install --instance iqbill_cabang2 --dir /opt/iqbill_cabang2 --port 8091 --gowa-port 3002
+
+# 2. Cek apakah aplikasi aktif, berjalan di port berapa, dan status container
+sudo bash iqbill.sh status
+
+# 3. Ganti custom port kapan saja (otomatis update .env & recreate container)
+sudo bash iqbill.sh port
+# atau langsung:
+sudo bash iqbill.sh port --port 9000 --gowa-port 3005
+
+# 4. Kontrol lifecycle, update, log, sinkronisasi GOWA & backup
+sudo bash iqbill.sh start
+sudo bash iqbill.sh stop
+sudo bash iqbill.sh restart
+sudo bash iqbill.sh update
+sudo bash iqbill.sh logs app        # app | queue | scheduler | gowa (atau kosong untuk semua)
+sudo bash iqbill.sh gowa-sync
+sudo bash iqbill.sh backup
+sudo bash iqbill.sh list
+
+# 5. Uninstall aman (interaktif dengan opsi backup SQLite & hapus volume/image/direktori)
+sudo bash iqbill.sh uninstall
+```
+
+---
+
+## Deployment Menggunakan Docker & Docker Compose
+
+Jika Anda ingin mengelola stack Docker secara manual tanpa `iqbill.sh`, proyek ini telah dilengkapi [`Dockerfile`](Dockerfile) (multi-stage build: Node 22 Vite Plus → Rust release → Debian Bookworm slim non-root) dan [`docker-compose.yml`](docker-compose.yml).
+
+### Arsitektur Container (4 Service Ringan)
+
+| Service | Peran | Port | Volume |
+| --- | --- | --- | --- |
+| **`app`** | HTTP Server Axum/Tokio + Aset Statik + Auto-Migrate & Seed | `${APP_HOST_BIND:-0.0.0.0}:${APP_PORT:-8080}:8000` | `app_storage:/app/storage/app` |
+| **`queue`** | Queue Worker background (MikroTik, WhatsApp, Telegram) | Internal | `app_storage:/app/storage/app` |
+| **`scheduler`** | Task Scheduler otomatis (Invoice, Reminder, Isolir, Backup) | Internal | `app_storage:/app/storage/app` |
+| **`gowa`** | Go-WhatsApp Web Multidevice (`v8+`) | `127.0.0.1:${GOWA_HOST_PORT:-3000}:3000` | `gowa_storages`, `gowa_statics` |
+
+> Tidak diperlukan Nginx sidecar, PHP-FPM, MySQL, maupun Redis terpisah untuk konfigurasi default: binary Rust melayani HTTP dan aset produksi secara native di port `8000`, dan database SQLite disimpan pada volume bersama `app_storage`.
+
+### Langkah Instalasi Manual Docker Compose
+
+1. **Salin `.env.example` menjadi `.env` dan isi nilai wajib:**
+   ```bash
+   cp .env.example .env
+   chmod 600 .env
+   ```
+
+   Pastikan variabel berikut sudah diatur pada `.env`:
+   ```dotenv
+   COMPOSE_PROJECT_NAME=iqbill
+   APP_ENV=production
+   APP_DEBUG=false
+   APP_KEY=base64:ISI_HASIL_OPENSSL_RAND_BASE64_32
+   APP_URL=https://billing.domain-isp-anda.id
+
+   # Custom port host (ubah sesuai kebutuhan, contoh 8080 atau 9000)
+   APP_HOST_BIND=0.0.0.0
+   APP_PORT=8080
+
+   # Database SQLite di dalam volume Docker
+   DB_CONNECTION=sqlite
+   DATABASE_URL=sqlite:///app/storage/app/database.sqlite?mode=rwc
+
+   # Super Admin awal (wajib ganti password saat login pertama)
+   ADMIN_EMAIL=admin@domain-isp-anda.id
+   ADMIN_PASSWORD=GantiPasswordAwalKuat123!
+   ADMIN_REQUIRE_PASSWORD_CHANGE=true
+
+   # Go-WhatsApp internal Docker network
+   GOWA_API_URL=http://gowa:3000
+   GOWA_BASIC_AUTH_USER=iqbill
+   GOWA_BASIC_AUTH_PASSWORD=GantiPasswordGowaKuat123!
+   GOWA_DEVICE_ID=iqbill
+   GOWA_HOST_BIND=127.0.0.1
+   GOWA_HOST_PORT=3000
+   ```
+
+   Generate `APP_KEY` cepat di Linux:
+   ```bash
+   echo "base64:$(openssl rand -base64 32)"
+   ```
+
+2. **Build & jalankan seluruh container:**
+   ```bash
+   docker compose pull gowa
+   docker compose build app
+   docker compose up -d
+   ```
+
+3. **Verifikasi status & healthcheck:**
+   ```bash
+   docker compose ps
+   curl -fsS http://127.0.0.1:${APP_PORT:-8080}/up
+   docker compose logs -f app
+   ```
+
+4. **Mengubah Custom Port di Docker Compose:**
+   Ubah `APP_PORT` (dan/atau `APP_HOST_BIND`, `APP_URL`, `GOWA_HOST_PORT`) pada `.env`, lalu terapkan tanpa perlu build ulang:
+   ```bash
+   docker compose up -d --force-recreate app gowa
+   ```
+
+5. **Update & Rebuild ke Versi Terbaru:**
+   ```bash
+   git pull --ff-only
+   docker compose build app
+   docker compose up -d --remove-orphans
+   ```
+   Migrasi database baru akan dijalankan otomatis oleh `docker/entrypoint.sh` saat container `app` dinyalakan (`AUTO_MIGRATE=true`).
 
 ---
 
@@ -231,6 +383,7 @@ Migrasi SQL sudah tertanam (*embedded*) di dalam binary `iqbil-rust`. Anda hanya
 ├── iqbil-rust          # Binary dari target/release/iqbil-rust (chmod +x)
 ├── .env                # File konfigurasi produksi (chmod 600)
 ├── public/             # Seluruh isi folder public/ termasuk public/build/
+├── resources/views/    # Root HTML template Inertia (app.html)
 └── storage/
     ├── app/            # Database SQLite (jika pakai SQLite) & file backup .iqb / .rsc
     └── logs/           # Log aplikasi (jika LOG_CHANNEL=daily/stack)
@@ -371,7 +524,7 @@ Type=simple
 User=iqbill
 Group=iqbill
 WorkingDirectory=/opt/iqbill
-ExecStart=/opt/iqbill/iqbil-rust queue:work --tries=3 --timeout=120
+ExecStart=/opt/iqbill/iqbil-rust queue:work --concurrency=4 --sleep=3 --max-time=3600
 Restart=always
 RestartSec=5
 

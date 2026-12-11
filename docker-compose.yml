@@ -1,0 +1,168 @@
+x-app-env: &app-env
+  APP_NAME: ${APP_NAME:-IQ Bill}
+  APP_ENV: ${APP_ENV:-production}
+  APP_DEBUG: ${APP_DEBUG:-false}
+  APP_KEY: ${APP_KEY:?Set APP_KEY in .env before starting Docker Compose}
+  APP_URL: ${APP_URL:-http://localhost:8080}
+  APP_BASE_PATH: /app
+
+  SERVER_HOST: 0.0.0.0
+  SERVER_PORT: 8000
+  SERVER_MAX_CONNECTIONS: ${SERVER_MAX_CONNECTIONS:-8192}
+  SERVER_IDLE_TIMEOUT: ${SERVER_IDLE_TIMEOUT:-75}
+  SERVER_SHUTDOWN_TIMEOUT: ${SERVER_SHUTDOWN_TIMEOUT:-20}
+
+  LOG_CHANNEL: ${LOG_CHANNEL:-stderr}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  TZ: ${TZ:-Asia/Jakarta}
+
+  DB_CONNECTION: ${DB_CONNECTION:-sqlite}
+  DATABASE_URL: ${DATABASE_URL:-sqlite:///app/storage/app/database.sqlite?mode=rwc}
+
+  SESSION_DRIVER: ${SESSION_DRIVER:-database}
+  SESSION_LIFETIME: ${SESSION_LIFETIME:-120}
+  SESSION_ENCRYPT: ${SESSION_ENCRYPT:-true}
+  SESSION_COOKIE: ${SESSION_COOKIE:-iqbill_session}
+  SESSION_SECURE_COOKIE: ${SESSION_SECURE_COOKIE:-false}
+
+  CACHE_STORE: ${CACHE_STORE:-database}
+  QUEUE_CONNECTION: ${QUEUE_CONNECTION:-database}
+  QUEUE_WORK_QUEUES: ${QUEUE_WORK_QUEUES:-default}
+  QUEUE_CONCURRENCY: ${QUEUE_CONCURRENCY:-4}
+  QUEUE_SLEEP: ${QUEUE_SLEEP:-3}
+  QUEUE_MAX_TIME: ${QUEUE_MAX_TIME:-3600}
+
+  BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-12}
+  FILESYSTEM_DISK: ${FILESYSTEM_DISK:-local}
+  INERTIA_SSR: ${INERTIA_SSR:-false}
+
+  ISP_COMPANY_NAME: ${ISP_COMPANY_NAME:-IQ Bill Net}
+  ISP_COMPANY_ADDRESS: ${ISP_COMPANY_ADDRESS:-Jl. Contoh No. 1, Indonesia}
+  ISP_COMPANY_PHONE: ${ISP_COMPANY_PHONE:-6281100000001}
+
+  ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@iqbill.local}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+  ADMIN_PHONE: ${ADMIN_PHONE:-6281100000000}
+  ADMIN_REQUIRE_PASSWORD_CHANGE: ${ADMIN_REQUIRE_PASSWORD_CHANGE:-true}
+
+  SUMOPOD_ENVIRONMENT: ${SUMOPOD_ENVIRONMENT:-sandbox}
+  SUMOPOD_SANDBOX_BASE_URL: ${SUMOPOD_SANDBOX_BASE_URL:-https://sandbox-pay.sumopod.com/api/v1/payments}
+  SUMOPOD_LIVE_BASE_URL: ${SUMOPOD_LIVE_BASE_URL:-https://pay.sumopod.com/api/v1/payments}
+
+  GOWA_API_URL: ${GOWA_API_URL:-http://gowa:3000}
+  GOWA_BASIC_AUTH_USER: ${GOWA_BASIC_AUTH_USER:-iqbill}
+  GOWA_BASIC_AUTH_PASSWORD: ${GOWA_BASIC_AUTH_PASSWORD:?Set GOWA_BASIC_AUTH_PASSWORD in .env before starting Docker Compose}
+  GOWA_DEVICE_ID: ${GOWA_DEVICE_ID:-iqbill}
+  GOWA_AUTO_SYNC: ${GOWA_AUTO_SYNC:-true}
+  GOWA_FORCE_SYNC: ${GOWA_FORCE_SYNC:-false}
+
+  AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
+  AUTO_SEED: ${AUTO_SEED:-true}
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-iqbill}-app:latest
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_app
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "${APP_HOST_BIND:-0.0.0.0}:${APP_PORT:-8080}:8000"
+    environment:
+      <<: *app-env
+      CONTAINER_ROLE: app
+    volumes:
+      - app_storage:/app/storage/app
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/up >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - app_net
+      - gowa_net
+
+  queue:
+    image: ${COMPOSE_PROJECT_NAME:-iqbill}-app:latest
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_queue
+    restart: unless-stopped
+    stop_grace_period: 90s
+    environment:
+      <<: *app-env
+      CONTAINER_ROLE: queue
+      AUTO_MIGRATE: "false"
+      AUTO_SEED: "false"
+      GOWA_AUTO_SYNC: "false"
+    volumes:
+      - app_storage:/app/storage/app
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'iqbil-rust queue:work' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - app_net
+      - gowa_net
+
+  scheduler:
+    image: ${COMPOSE_PROJECT_NAME:-iqbill}-app:latest
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_scheduler
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *app-env
+      CONTAINER_ROLE: scheduler
+      AUTO_MIGRATE: "false"
+      AUTO_SEED: "false"
+      GOWA_AUTO_SYNC: "false"
+    volumes:
+      - app_storage:/app/storage/app
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'iqbil-rust schedule:work' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - app_net
+      - gowa_net
+
+  gowa:
+    image: ${GOWA_IMAGE:-aldinokemal2104/go-whatsapp-web-multidevice:latest}
+    container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_gowa
+    restart: unless-stopped
+    ports:
+      - "${GOWA_HOST_BIND:-127.0.0.1}:${GOWA_HOST_PORT:-3000}:3000"
+    environment:
+      APP_PORT: 3000
+      APP_BASIC_AUTH: "${GOWA_BASIC_AUTH_USER:-iqbill}:${GOWA_BASIC_AUTH_PASSWORD:?Set GOWA_BASIC_AUTH_PASSWORD in .env before starting Docker Compose}"
+      APP_DEBUG: ${GOWA_DEBUG:-false}
+      APP_OS: ${GOWA_DEVICE_OS:-IQ Bill}
+      WHATSAPP_ACCOUNT_VALIDATION: ${GOWA_ACCOUNT_VALIDATION:-false}
+      WHATSAPP_CHAT_STORAGE: ${GOWA_CHAT_STORAGE:-false}
+    volumes:
+      - gowa_storages:/app/storages
+      - gowa_statics:/app/statics
+    networks:
+      - gowa_net
+
+volumes:
+  app_storage:
+  gowa_storages:
+  gowa_statics:
+
+networks:
+  app_net:
+    driver: bridge
+  gowa_net:
+    driver: bridge

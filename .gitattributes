@@ -1,5 +1,6 @@
 * text=auto eol=lf
 
+*.sh text eol=lf
 *.css diff=css
 *.html diff=html
 *.md diff=markdown
