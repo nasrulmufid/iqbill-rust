@@ -317,3 +317,11 @@ pub async fn cmd_sync_gowa_config(
     console.success(format!("Synchronized Go-WhatsApp gateway URL ({url})."));
     Ok(())
 }
+
+/// Verify database connectivity and migrations are ready, printing the users row count.
+#[command("system:db-ready")]
+pub async fn cmd_system_db_ready(console: &mut Console) -> laravel::Result<()> {
+    let count = laravel::db::table("users").count().await?;
+    console.line(count.to_string());
+    Ok(())
+}

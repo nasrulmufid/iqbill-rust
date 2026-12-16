@@ -1,6 +1,7 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
+use crate::config::hosts::TrustedHosts;
 use crate::http::middleware::{HandleInertiaRequests, security_headers};
 use crate::models::User;
 use crate::routes;
@@ -21,7 +22,7 @@ pub fn configure() -> ApplicationBuilder {
                 .channels(routes::channels::routes)
                 .health("/up");
         })
-        .with_middleware(|middleware, _| {
+        .with_middleware(|middleware, config| {
             middleware.trust_proxies([
                 "127.0.0.1/32",
                 "::1/128",
@@ -29,6 +30,9 @@ pub fn configure() -> ApplicationBuilder {
                 "172.16.0.0/12",
                 "192.168.0.0/16",
             ]);
+            if let Some(hosts) = config.section::<TrustedHosts>().resolve(&config.app.url) {
+                middleware.trust_hosts(hosts);
+            }
             middleware.web(|web| {
                 web.append(security_headers)
                     .append(inertia::middleware(HandleInertiaRequests));

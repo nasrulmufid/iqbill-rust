@@ -36,6 +36,7 @@ readonly APP_BRAND="IQ Bill (Laravel for Rust)"
 readonly DEFAULT_INSTALL_DIR="/opt/iqbill"
 readonly DEFAULT_INSTANCE_NAME="iqbill"
 readonly DEFAULT_REPO_URL="${IQBILL_REPO_URL:-https://github.com/nasrulmufid/iqbill-rust.git}"
+readonly DEFAULT_MYSQL_IMAGE="mysql:8.4"
 readonly DEFAULT_GOWA_IMAGE="aldinokemal2104/go-whatsapp-web-multidevice:latest"
 readonly LOG_DIR="/var/log/iqbill"
 readonly TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
@@ -71,6 +72,7 @@ SPINNER_PID=""
 # Configured deployment values
 CFG_INSTANCE_NAME="$DEFAULT_INSTANCE_NAME"
 CFG_APP_URL=""
+CFG_TRUSTED_HOSTS=""
 CFG_APP_BIND="0.0.0.0"
 CFG_APP_PORT="8080"
 CFG_GOWA_PORT="3000"
@@ -307,13 +309,36 @@ generate_app_key() {
     printf 'base64:%s' "$raw"
 }
 
-detect_server_ip() {
+detect_public_ip() {
+    local ip=""
+    if command -v curl >/dev/null 2>&1; then
+        for url in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ifconfig.me/ip"; do
+            ip="$(curl -4fsS --max-time 3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                printf '%s' "$ip"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+detect_local_ip() {
     local ip=""
     if command -v ip >/dev/null 2>&1; then
         ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
     fi
     if [[ -z "$ip" ]] && command -v hostname >/dev/null 2>&1; then
         ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    fi
+    printf '%s' "${ip:-127.0.0.1}"
+}
+
+detect_server_ip() {
+    local ip=""
+    ip="$(detect_public_ip || true)"
+    if [[ -z "$ip" ]]; then
+        ip="$(detect_local_ip)"
     fi
     printf '%s' "${ip:-127.0.0.1}"
 }
@@ -522,8 +547,10 @@ print_live_status_panel() {
         fi
     fi
 
-    local app_state queue_state sched_state gowa_state
-    local app_health queue_health sched_health
+    local mysql_state app_state queue_state sched_state gowa_state
+    local mysql_health app_health queue_health sched_health
+    mysql_state="$(get_container_state "${instance}_mysql")"
+    mysql_health="$(get_container_health "${instance}_mysql")"
     app_state="$(get_container_state "${instance}_app")"
     app_health="$(get_container_health "${instance}_app")"
     queue_state="$(get_container_state "${instance}_queue")"
@@ -533,6 +560,7 @@ print_live_status_panel() {
     gowa_state="$(get_container_state "${instance}_gowa")"
 
     local running_count=0
+    [[ "$mysql_state" == "running" ]] && running_count=$((running_count + 1))
     [[ "$app_state" == "running" ]] && running_count=$((running_count + 1))
     [[ "$queue_state" == "running" ]] && running_count=$((running_count + 1))
     [[ "$sched_state" == "running" ]] && running_count=$((running_count + 1))
@@ -559,15 +587,15 @@ print_live_status_panel() {
         app_badge="${C_DIM}○ NOT INSTALLED${C_RESET}"
     elif [[ "$has_docker" == "false" ]]; then
         app_badge="${C_YELLOW}○ DOCKER NOT INSTALLED${C_RESET}"
-    elif (( running_count == 4 )) && [[ "$app_health" == "healthy" || "$app_health" == "none" ]]; then
-        app_badge="${C_BOLD}${C_GREEN}● ACTIVE (RUNNING 4/4)${C_RESET}"
+    elif (( running_count == 5 )) && [[ "$app_health" == "healthy" || "$app_health" == "none" ]]; then
+        app_badge="${C_BOLD}${C_GREEN}● ACTIVE (RUNNING 5/5)${C_RESET}"
         if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 3 "http://127.0.0.1:${cfg_port}/up" >/dev/null 2>&1; then
             http_probe="${C_GREEN}HTTP 200 OK (/up)${C_RESET}"
         else
             http_probe="${C_YELLOW}No response on 127.0.0.1:${cfg_port}/up${C_RESET}"
         fi
     elif (( running_count > 0 )); then
-        app_badge="${C_BOLD}${C_YELLOW}◐ PARTIAL / STARTING (${running_count}/4 running)${C_RESET}"
+        app_badge="${C_BOLD}${C_YELLOW}◐ PARTIAL / STARTING (${running_count}/5 running)${C_RESET}"
         if [[ "$app_state" == "running" ]] && command -v curl >/dev/null 2>&1 && curl -fsS --max-time 3 "http://127.0.0.1:${cfg_port}/up" >/dev/null 2>&1; then
             http_probe="${C_GREEN}HTTP 200 OK (/up)${C_RESET}"
         fi
@@ -589,7 +617,8 @@ print_live_status_panel() {
         printf '  HTTP Port     : %sNot configured yet (default: 8080)%s\n' "$C_DIM" "$C_RESET"
     fi
     if [[ "$has_docker" == "true" && -f "${target_dir}/docker-compose.yml" ]]; then
-        printf '  Services      : %s  %s  %s  %s\n' \
+        printf '  Services      : %s  %s  %s  %s  %s\n' \
+            "$(format_service_badge "mysql" "$mysql_state" "$mysql_health")" \
             "$(format_service_badge "app" "$app_state" "$app_health")" \
             "$(format_service_badge "queue" "$queue_state" "$queue_health")" \
             "$(format_service_badge "scheduler" "$sched_state" "$sched_health")" \
@@ -995,6 +1024,12 @@ configure_environment() {
     prompt_value "Public Application URL (e.g. https://billing.isp-anda.id or ${default_url})" "$default_url" CFG_APP_URL
     CFG_APP_URL="${CFG_APP_URL%/}"
 
+    local default_trusted_hosts=""
+    if [[ "$CFG_APP_URL" != *"://${server_ip}"* && "$server_ip" != "127.0.0.1" ]]; then
+        default_trusted_hosts="$server_ip"
+    fi
+    prompt_value "Additional trusted hosts (comma-separated, e.g. ${server_ip} or *, leave blank for APP_URL only)" "$default_trusted_hosts" CFG_TRUSTED_HOSTS
+
     # Go-WhatsApp loopback host port
     local suggested_gowa_port="${OPT_GOWA_PORT:-3000}"
     if is_port_in_use "$suggested_gowa_port"; then
@@ -1043,9 +1078,11 @@ configure_environment() {
         info "HTTP APP_URL detected -> setting SESSION_SECURE_COOKIE=false (enable true after adding HTTPS)"
     fi
 
-    local app_key gowa_pass cookie_slug
+    local app_key gowa_pass db_pass db_root_pass cookie_slug
     app_key="$(generate_app_key)"
     gowa_pass="$(generate_secret 24)"
+    db_pass="$(generate_secret 24)"
+    db_root_pass="$(generate_secret 28)"
     CFG_ADMIN_PASSWORD="$(generate_secret 16)"
     cookie_slug="$(printf '%s' "$CFG_INSTANCE_NAME" | tr '-' '_')"
 
@@ -1055,12 +1092,21 @@ configure_environment() {
     set_env_var "$env_file" "APP_DEBUG" "false"
     set_env_var "$env_file" "APP_KEY" "$app_key"
     set_env_var "$env_file" "APP_URL" "$CFG_APP_URL"
+    set_env_var "$env_file" "APP_TRUSTED_HOSTS" "$CFG_TRUSTED_HOSTS"
     set_env_var "$env_file" "APP_HOST_BIND" "$CFG_APP_BIND"
     set_env_var "$env_file" "APP_PORT" "$CFG_APP_PORT"
     set_env_var "$env_file" "SERVER_HOST" "0.0.0.0"
     set_env_var "$env_file" "SERVER_PORT" "8000"
-    set_env_var "$env_file" "DB_CONNECTION" "sqlite"
-    set_env_var "$env_file" "DATABASE_URL" "sqlite:///app/storage/app/database.sqlite?mode=rwc"
+    set_env_var "$env_file" "MYSQL_IMAGE" "$DEFAULT_MYSQL_IMAGE"
+    set_env_var "$env_file" "DB_CONNECTION" "mysql"
+    set_env_var "$env_file" "DB_HOST" "mysql"
+    set_env_var "$env_file" "DB_PORT" "3306"
+    set_env_var "$env_file" "DB_DATABASE" "iqbill"
+    set_env_var "$env_file" "DB_USERNAME" "iqbill"
+    set_env_var "$env_file" "DB_PASSWORD" "$db_pass"
+    set_env_var "$env_file" "DB_ROOT_PASSWORD" "$db_root_pass"
+    set_env_var "$env_file" "DB_MAX_CONNECTIONS" "20"
+    set_env_var "$env_file" "DATABASE_URL" "mysql://iqbill:${db_pass}@mysql:3306/iqbill"
     set_env_var "$env_file" "SESSION_DRIVER" "database"
     set_env_var "$env_file" "SESSION_ENCRYPT" "true"
     set_env_var "$env_file" "SESSION_COOKIE" "${cookie_slug}_session"
@@ -1096,8 +1142,8 @@ validate_stack() {
 }
 
 build_and_start_stack() {
-    run_logged "Pulling Go-WhatsApp (GOWA) runtime image" \
-        compose_cmd "$INSTALL_DIR" pull gowa
+    run_logged "Pulling MySQL 8.4 & Go-WhatsApp (GOWA) runtime images" \
+        compose_cmd "$INSTALL_DIR" pull mysql gowa
     run_logged "Building IQ Bill Rust + React production image (first build may take several minutes)" \
         compose_cmd "$INSTALL_DIR" build app
     run_logged "Starting IQ Bill containers (${CFG_INSTANCE_NAME})" \
@@ -1105,10 +1151,11 @@ build_and_start_stack() {
 }
 
 wait_for_stack_health() {
-    local timeout_sec=120
+    local timeout_sec=180
     local elapsed=0
     local prefix="${CFG_INSTANCE_NAME:-iqbill}"
     local health_containers=(
+        "${prefix}_mysql"
         "${prefix}_app"
         "${prefix}_queue"
         "${prefix}_scheduler"
@@ -1151,7 +1198,7 @@ wait_for_stack_health() {
 
         if [[ "$all_ready" == "true" ]]; then
             [[ -t 1 ]] && printf '\n'
-            ok "All 4 IQ Bill containers for instance '${prefix}' are healthy and running!"
+            ok "All 5 IQ Bill containers for instance '${prefix}' are healthy and running!"
             break
         fi
 
@@ -1178,8 +1225,11 @@ print_install_summary() {
     printf '%s======================================================================%s\n' "$C_GREEN" "$C_RESET"
     printf '  Instance Name         : %s%s%s\n' "$C_BOLD" "$CFG_INSTANCE_NAME" "$C_RESET"
     printf '  Application URL       : %s%s%s\n' "$C_BOLD" "$CFG_APP_URL" "$C_RESET"
+    if [[ -n "$CFG_TRUSTED_HOSTS" ]]; then
+        printf '  Extra Trusted Hosts   : %s\n' "$CFG_TRUSTED_HOSTS"
+    fi
     printf '  Host HTTP Port        : %s:%s -> container :8000\n' "$CFG_APP_BIND" "$CFG_APP_PORT"
-    printf '  Database              : SQLite (Docker volume: %s_app_storage)\n' "$CFG_INSTANCE_NAME"
+    printf '  Database              : MySQL 8.4 (Docker volume: %s_mysql_data)\n' "$CFG_INSTANCE_NAME"
     printf '  Install Directory     : %s\n' "$INSTALL_DIR"
     printf '  Super Admin Email     : %s\n' "$CFG_ADMIN_EMAIL"
     if [[ "$CFG_ENV_CREATED" == "true" && -n "$CFG_ADMIN_PASSWORD" ]]; then
@@ -1423,18 +1473,20 @@ do_logs() {
     if [[ -z "$svc" && "$NON_INTERACTIVE" != "true" && -t 0 ]]; then
         printf '\n  Select service log to tail:\n'
         printf '    1) All services\n'
-        printf '    2) app (HTTP server & migrations)\n'
-        printf '    3) queue (background jobs)\n'
-        printf '    4) scheduler (cron tasks)\n'
-        printf '    5) gowa (Go-WhatsApp)\n'
+        printf '    2) mysql (MySQL 8.4 database)\n'
+        printf '    3) app (HTTP server & migrations)\n'
+        printf '    4) queue (background jobs)\n'
+        printf '    5) scheduler (cron tasks)\n'
+        printf '    6) gowa (Go-WhatsApp)\n'
         local pick=""
-        read -r -p "  Choice [1-5, default 1]: " pick
+        read -r -p "  Choice [1-6, default 1]: " pick
         case "${pick:-1}" in
             1) svc="" ;;
-            2) svc="app" ;;
-            3) svc="queue" ;;
-            4) svc="scheduler" ;;
-            5) svc="gowa" ;;
+            2) svc="mysql" ;;
+            3) svc="app" ;;
+            4) svc="queue" ;;
+            5) svc="scheduler" ;;
+            6) svc="gowa" ;;
             *) svc="" ;;
         esac
     fi
@@ -1460,6 +1512,51 @@ do_gowa_sync() {
         compose_cmd "$target_dir" exec -T app gosu iqbill /usr/local/bin/iqbil-rust gowa:sync-config --force
 }
 
+backup_instance_database() {
+    local target_dir="$1"
+    local prefix="$2"
+    local label="${3:-backup}"
+    local env_file="${target_dir}/.env"
+    local db_conn="mysql"
+    if [[ -f "$env_file" ]]; then
+        db_conn="$(get_env_var "$env_file" "DB_CONNECTION")"
+        db_conn="${db_conn:-mysql}"
+    fi
+
+    if [[ "$db_conn" == "sqlite" ]]; then
+        local app_container="${prefix}_app"
+        local host_backup="/root/${prefix}-${label}-${TIMESTAMP}.sqlite"
+        if docker ps --format '{{.Names}}' | grep -qx "$app_container" \
+            && docker exec "$app_container" sh -c 'sqlite3 /app/storage/app/database.sqlite ".backup /tmp/iqbill-backup.sqlite"' >> "$LOG_FILE" 2>&1 \
+            && docker cp "${app_container}:/tmp/iqbill-backup.sqlite" "$host_backup" >> "$LOG_FILE" 2>&1; then
+            docker exec "$app_container" rm -f /tmp/iqbill-backup.sqlite >/dev/null 2>&1 || true
+            chmod 600 "$host_backup"
+            ok "Hot SQLite database backup saved to: ${host_backup}"
+            return 0
+        fi
+        rm -f "$host_backup"
+        warn "Direct SQLite hot backup failed (check ${LOG_FILE})."
+        return 1
+    fi
+
+    local mysql_container="${prefix}_mysql"
+    local host_backup="/root/${prefix}-${label}-${TIMESTAMP}.sql.gz"
+    if docker ps --format '{{.Names}}' | grep -qx "$mysql_container"; then
+        if docker exec "$mysql_container" sh -c 'mysqldump --single-transaction --routines --triggers --quick -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' 2>> "$LOG_FILE" \
+            | gzip -c > "$host_backup"; then
+            chmod 600 "$host_backup"
+            ok "MySQL database backup saved to: ${host_backup}"
+            return 0
+        fi
+        rm -f "$host_backup"
+        warn "MySQL mysqldump backup failed (check ${LOG_FILE})."
+        return 1
+    fi
+
+    warn "Container ${mysql_container} is not running; skipped direct MySQL dump."
+    return 1
+}
+
 do_backup() {
     init_logging "backup"
     require_root "backup"
@@ -1471,17 +1568,9 @@ do_backup() {
 
     printf '\n%s%s — Manual Backup (%s)%s\n\n' "$C_BOLD$C_CYAN" "$APP_BRAND" "$CFG_INSTANCE_NAME" "$C_RESET"
     local app_container="${CFG_INSTANCE_NAME}_app"
-    local host_backup="/root/${CFG_INSTANCE_NAME}-sqlite-${TIMESTAMP}.sqlite"
 
     if docker ps --format '{{.Names}}' | grep -qx "$app_container"; then
-        if docker exec "$app_container" sh -c 'sqlite3 /app/storage/app/database.sqlite ".backup /tmp/iqbill-backup.sqlite"' >> "$LOG_FILE" 2>&1 \
-            && docker cp "${app_container}:/tmp/iqbill-backup.sqlite" "$host_backup" >> "$LOG_FILE" 2>&1; then
-            docker exec "$app_container" rm -f /tmp/iqbill-backup.sqlite >/dev/null 2>&1 || true
-            chmod 600 "$host_backup"
-            ok "Hot SQLite database backup saved to: ${host_backup}"
-        else
-            warn "Direct SQLite hot backup failed (check ${LOG_FILE})."
-        fi
+        backup_instance_database "$target_dir" "$CFG_INSTANCE_NAME" "db" || true
 
         if prompt_yes_no "Also trigger encrypted IQ Bill .iqb auto-backup command (sends to Telegram if configured)?" "y"; then
             run_logged "Running system:auto-backup --force" \
@@ -1575,7 +1664,7 @@ do_uninstall() {
     info "Target directory : ${INSTALL_DIR}"
 
     if [[ "$AUTO_YES" != "true" ]]; then
-        if prompt_yes_no "Delete persistent Docker volumes for '${CFG_INSTANCE_NAME}' (SQLite database, backups, WhatsApp session)?" "n"; then
+        if prompt_yes_no "Delete persistent Docker volumes for '${CFG_INSTANCE_NAME}' (MySQL database, backups, WhatsApp session)?" "n"; then
             PURGE_VOLUMES=true
         fi
         if prompt_yes_no "Remove IQ Bill Docker images for '${CFG_INSTANCE_NAME}'?" "y"; then
@@ -1591,7 +1680,7 @@ do_uninstall() {
         printf '\n%s  Uninstall Plan:%s\n' "$C_BOLD" "$C_RESET"
         printf '    - Target instance                           : %s\n' "$CFG_INSTANCE_NAME"
         printf '    - Stop & remove instance containers/networks: YES\n'
-        printf '    - Purge Docker volumes (SQLite & WA session): %s\n' "$PURGE_VOLUMES"
+        printf '    - Purge Docker volumes (MySQL & WA session) : %s\n' "$PURGE_VOLUMES"
         printf '    - Remove instance Docker images             : %s\n' "$PURGE_IMAGES"
         printf '    - Delete directory %-24s : %s\n' "(${INSTALL_DIR})" "$PURGE_FILES"
         printf '    - Purge Docker Engine from host             : %s\n\n' "$PURGE_DOCKER"
@@ -1605,19 +1694,13 @@ do_uninstall() {
     fi
 
     local app_container="${CFG_INSTANCE_NAME}_app"
+    local mysql_container="${CFG_INSTANCE_NAME}_mysql"
 
-    step_banner 2 5 "Pre-Uninstall SQLite Database Backup Check"
-    if [[ "$PURGE_VOLUMES" == "true" ]] && command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx "$app_container"; then
-        if prompt_yes_no "Create a hot SQLite backup before wiping volumes?" "y"; then
-            local backup_file="/root/${CFG_INSTANCE_NAME}-backup-${TIMESTAMP}.sqlite"
-            if docker exec "$app_container" sh -c 'sqlite3 /app/storage/app/database.sqlite ".backup /tmp/pre-uninstall.sqlite"' >> "$LOG_FILE" 2>&1 \
-                && docker cp "${app_container}:/tmp/pre-uninstall.sqlite" "$backup_file" >> "$LOG_FILE" 2>&1; then
-                chmod 600 "$backup_file"
-                ok "SQLite backup saved to ${backup_file}"
-            else
-                warn "Automatic SQLite backup failed (see ${LOG_FILE}); continuing uninstall."
-                rm -f "$backup_file"
-            fi
+    step_banner 2 5 "Pre-Uninstall Database Backup Check"
+    if [[ "$PURGE_VOLUMES" == "true" ]] && command -v docker >/dev/null 2>&1 \
+        && ( docker ps --format '{{.Names}}' | grep -qx "$mysql_container" || docker ps --format '{{.Names}}' | grep -qx "$app_container" ); then
+        if prompt_yes_no "Create a database backup before wiping volumes?" "y"; then
+            backup_instance_database "$INSTALL_DIR" "$CFG_INSTANCE_NAME" "pre-uninstall" || true
         fi
     else
         info "Skipping database backup."
@@ -1633,7 +1716,7 @@ do_uninstall() {
             compose_cmd "$INSTALL_DIR" "${down_args[@]}" || true
 
         if [[ "$PURGE_IMAGES" == "true" ]]; then
-            local gowa_img
+            local gowa_img mysql_img
             gowa_img="$(get_env_var "${INSTALL_DIR}/.env" "GOWA_IMAGE")"
             gowa_img="${gowa_img:-$DEFAULT_GOWA_IMAGE}"
             if [[ -z "$(docker ps -a --filter "ancestor=${gowa_img}" -q 2>/dev/null || true)" ]]; then
@@ -1641,11 +1724,19 @@ do_uninstall() {
             else
                 info "Keeping Go-WhatsApp image (${gowa_img}) because another instance still uses it."
             fi
+
+            mysql_img="$(get_env_var "${INSTALL_DIR}/.env" "MYSQL_IMAGE")"
+            mysql_img="${mysql_img:-$DEFAULT_MYSQL_IMAGE}"
+            if [[ -z "$(docker ps -a --filter "ancestor=${mysql_img}" -q 2>/dev/null || true)" ]]; then
+                run_logged "Removing unused MySQL image (${mysql_img})" docker rmi -f "$mysql_img" || true
+            else
+                info "Keeping MySQL image (${mysql_img}) because another instance still uses it."
+            fi
         fi
     elif command -v docker >/dev/null 2>&1; then
         info "docker-compose.yml not found in ${INSTALL_DIR}; cleaning up ${CFG_INSTANCE_NAME}_* containers if present."
         local svc c
-        for svc in app queue scheduler gowa; do
+        for svc in mysql app queue scheduler gowa; do
             c="${CFG_INSTANCE_NAME}_${svc}"
             if docker ps -a --format '{{.Names}}' | grep -qx "$c"; then
                 run_logged "Removing container ${c}" docker rm -f "$c" || true
@@ -1697,9 +1788,9 @@ Usage:
   sudo bash $0 port [--port N --gowa-port N]    Change custom HTTP / Go-WhatsApp port
   sudo bash $0 start|stop|restart               Start, stop, or restart containers
   sudo bash $0 update                           Pull latest code, rebuild & migrate
-  sudo bash $0 logs [app|queue|scheduler|gowa]  Stream container logs
+  sudo bash $0 logs [mysql|app|queue|scheduler|gowa]  Stream container logs
   sudo bash $0 gowa-sync                        Force sync Go-WhatsApp config from .env to DB
-  sudo bash $0 backup                           Run hot SQLite & encrypted .iqb backup
+  sudo bash $0 backup                           Run MySQL/SQLite dump & encrypted .iqb backup
   sudo bash $0 list                             List all IQ Bill Docker instances on this server
   sudo bash $0 uninstall [options]              Stop and uninstall an IQ Bill instance
 
@@ -1711,7 +1802,7 @@ Options:
   --gowa-port PORT       Custom host loopback port for Go-WhatsApp (default: 3000)
   --non-interactive      Use defaults and auto-generated secrets without prompting
   --yes, -y              Skip interactive confirmation prompts
-  --purge-volumes        [uninstall] Remove Docker volumes (SQLite DB & WhatsApp session)
+  --purge-volumes        [uninstall] Remove Docker volumes (MySQL DB & WhatsApp session)
   --purge-images         [uninstall] Remove Docker images for this instance
   --purge-files          [uninstall] Delete this instance's installation directory
   --purge-docker         [uninstall] Completely uninstall Docker Engine & plugins

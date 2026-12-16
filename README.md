@@ -197,16 +197,17 @@ sudo bash iqbill.sh uninstall
 
 Jika Anda ingin mengelola stack Docker secara manual tanpa `iqbill.sh`, proyek ini telah dilengkapi [`Dockerfile`](Dockerfile) (multi-stage build: Node 22 Vite Plus → Rust release → Debian Bookworm slim non-root) dan [`docker-compose.yml`](docker-compose.yml).
 
-### Arsitektur Container (4 Service Ringan)
+### Arsitektur Container (5 Service Produksi)
 
 | Service | Peran | Port | Volume |
 | --- | --- | --- | --- |
+| **`mysql`** | Database MySQL 8.4 LTS (`utf8mb4`, private network `app_net`) | Internal (`3306`) | `mysql_data:/var/lib/mysql` |
 | **`app`** | HTTP Server Axum/Tokio + Aset Statik + Auto-Migrate & Seed | `${APP_HOST_BIND:-0.0.0.0}:${APP_PORT:-8080}:8000` | `app_storage:/app/storage/app` |
 | **`queue`** | Queue Worker background (MikroTik, WhatsApp, Telegram) | Internal | `app_storage:/app/storage/app` |
 | **`scheduler`** | Task Scheduler otomatis (Invoice, Reminder, Isolir, Backup) | Internal | `app_storage:/app/storage/app` |
 | **`gowa`** | Go-WhatsApp Web Multidevice (`v8+`) | `127.0.0.1:${GOWA_HOST_PORT:-3000}:3000` | `gowa_storages`, `gowa_statics` |
 
-> Tidak diperlukan Nginx sidecar, PHP-FPM, MySQL, maupun Redis terpisah untuk konfigurasi default: binary Rust melayani HTTP dan aset produksi secara native di port `8000`, dan database SQLite disimpan pada volume bersama `app_storage`.
+> Binary Rust melayani HTTP dan aset produksi secara native di port `8000`, terhubung ke container **`mysql:8.4`** di jaringan internal Docker (`app_net`), dan file backup/unggah disimpan di volume `app_storage`.
 
 ### Langkah Instalasi Manual Docker Compose
 
@@ -222,15 +223,25 @@ Jika Anda ingin mengelola stack Docker secara manual tanpa `iqbill.sh`, proyek i
    APP_ENV=production
    APP_DEBUG=false
    APP_KEY=base64:ISI_HASIL_OPENSSL_RAND_BASE64_32
-   APP_URL=https://billing.domain-isp-anda.id
+   # Wajib sesuai domain atau http://<IP_PUBLIC>:8080 yang dibuka di browser
+   APP_URL=http://203.0.113.10:8080
+   # Opsional: daftar host tambahan (pisah koma, mis. 203.0.113.10,billing.isp.id,*.isp.id atau *)
+   APP_TRUSTED_HOSTS=
 
    # Custom port host (ubah sesuai kebutuhan, contoh 8080 atau 9000)
    APP_HOST_BIND=0.0.0.0
    APP_PORT=8080
 
-   # Database SQLite di dalam volume Docker
-   DB_CONNECTION=sqlite
-   DATABASE_URL=sqlite:///app/storage/app/database.sqlite?mode=rwc
+   # Database MySQL 8.4 (bundled container di docker-compose.yml)
+   MYSQL_IMAGE=mysql:8.4
+   DB_CONNECTION=mysql
+   DB_HOST=mysql
+   DB_PORT=3306
+   DB_DATABASE=iqbill
+   DB_USERNAME=iqbill
+   DB_PASSWORD=GantiPasswordDbKuat123
+   DB_ROOT_PASSWORD=GantiPasswordRootDbKuat123
+   DATABASE_URL=mysql://iqbill:GantiPasswordDbKuat123@mysql:3306/iqbill
 
    # Super Admin awal (wajib ganti password saat login pertama)
    ADMIN_EMAIL=admin@domain-isp-anda.id
@@ -253,7 +264,7 @@ Jika Anda ingin mengelola stack Docker secara manual tanpa `iqbill.sh`, proyek i
 
 2. **Build & jalankan seluruh container:**
    ```bash
-   docker compose pull gowa
+   docker compose pull mysql gowa
    docker compose build app
    docker compose up -d
    ```
@@ -266,7 +277,7 @@ Jika Anda ingin mengelola stack Docker secara manual tanpa `iqbill.sh`, proyek i
    ```
 
 4. **Mengubah Custom Port di Docker Compose:**
-   Ubah `APP_PORT` (dan/atau `APP_HOST_BIND`, `APP_URL`, `GOWA_HOST_PORT`) pada `.env`, lalu terapkan tanpa perlu build ulang:
+   Ubah `APP_PORT` (dan/atau `APP_HOST_BIND`, `APP_URL`, `APP_TRUSTED_HOSTS`, `GOWA_HOST_PORT`) pada `.env`, lalu terapkan tanpa perlu build ulang:
    ```bash
    docker compose up -d --force-recreate app gowa
    ```

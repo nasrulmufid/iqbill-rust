@@ -21,46 +21,39 @@ if [ "${APP_ENV:-production}" = "production" ] && [ -z "${APP_KEY:-}" ]; then
     exit 1
 fi
 
-resolve_sqlite_path() {
-    url="${DATABASE_URL:-sqlite:///app/storage/app/database.sqlite?mode=rwc}"
-    # Strip query string (?mode=rwc, etc.) and sqlite:// prefix
-    path="${url%%\?*}"
-    path="${path#sqlite://}"
-    case "$path" in
-        /*) printf '%s' "$path" ;;
-        *)  printf '/app/%s' "$path" ;;
-    esac
-}
+db_conn="${DB_CONNECTION:-mysql}"
 
-db_conn="${DB_CONNECTION:-sqlite}"
+run_migrations_with_retry() {
+    max_attempts=30
+    attempt=1
+
+    while [ "$attempt" -le "$max_attempts" ]; do
+        if gosu iqbill /usr/local/bin/iqbil-rust migrate --force; then
+            return 0
+        fi
+        if [ "$db_conn" = "sqlite" ]; then
+            return 1
+        fi
+        echo "[entrypoint] Database not ready for migrations yet (${db_conn}); retrying... (${attempt}/${max_attempts})" >&2
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    echo "[entrypoint] ERROR: Timed out running database migrations (${db_conn})." >&2
+    return 1
+}
 
 if [ "$ROLE" = "app" ]; then
     if [ "${AUTO_MIGRATE:-true}" = "true" ]; then
-        echo "[entrypoint] Running database migrations..."
-        gosu iqbill /usr/local/bin/iqbil-rust migrate --force
+        echo "[entrypoint] Running database migrations (${db_conn})..."
+        run_migrations_with_retry
     fi
 
     if [ "${AUTO_SEED:-true}" = "true" ]; then
-        should_seed="false"
-        if [ "$db_conn" = "sqlite" ]; then
-            sqlite_path="$(resolve_sqlite_path)"
-            user_count="0"
-            if [ -f "$sqlite_path" ]; then
-                user_count="$(sqlite3 "$sqlite_path" "SELECT COUNT(*) FROM users;" 2>/dev/null || echo "0")"
-            fi
-            if [ "$user_count" = "0" ]; then
-                should_seed="true"
-            fi
-        else
-            if [ ! -f /app/storage/app/.seeded ]; then
-                should_seed="true"
-            fi
-        fi
-
-        if [ "$should_seed" = "true" ]; then
+        user_count="$(gosu iqbill /usr/local/bin/iqbil-rust system:db-ready 2>/dev/null | tr -dc '0-9' || true)"
+        if [ "$user_count" = "0" ]; then
             echo "[entrypoint] Database has no users; running initial database seeder..."
             gosu iqbill /usr/local/bin/iqbil-rust db:seed --force
-            gosu iqbill touch /app/storage/app/.seeded
         fi
     fi
 
@@ -83,18 +76,9 @@ wait_for_migrations() {
     max_attempts=45
     attempt=1
 
-    if [ "$db_conn" != "sqlite" ]; then
-        sleep 3
-        return 0
-    fi
-
-    sqlite_path="$(resolve_sqlite_path)"
     while [ "$attempt" -le "$max_attempts" ]; do
-        if [ -f "$sqlite_path" ]; then
-            has_users="$(sqlite3 "$sqlite_path" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='users';" 2>/dev/null || echo "0")"
-            if [ "$has_users" = "1" ]; then
-                return 0
-            fi
+        if gosu iqbill /usr/local/bin/iqbil-rust system:db-ready >/dev/null 2>&1; then
+            return 0
         fi
         echo "[entrypoint] Waiting for database migrations before starting ${ROLE}... (${attempt}/${max_attempts})"
         attempt=$((attempt + 1))
