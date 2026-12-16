@@ -30,7 +30,6 @@ type SettingsProps = {
     telegram_notify_payment: boolean;
     telegram_notify_error: boolean;
     has_telegram_bot_token: boolean;
-    has_google_maps_api_key: boolean;
 };
 
 type Props = {
@@ -73,7 +72,6 @@ export default function PaymentSettings({ settings, webhook_url }: Props) {
         telegram_chat_id: settings.telegram_chat_id ?? '',
         telegram_notify_payment: settings.telegram_notify_payment,
         telegram_notify_error: settings.telegram_notify_error,
-        google_maps_api_key: '',
     });
 
     const resolvedEndpoint =
@@ -92,7 +90,6 @@ export default function PaymentSettings({ settings, webhook_url }: Props) {
                     'wa_api_token',
                     'wa_basic_auth_password',
                     'telegram_bot_token',
-                    'google_maps_api_key',
                 ),
         });
     };
@@ -100,7 +97,7 @@ export default function PaymentSettings({ settings, webhook_url }: Props) {
     return (
         <AppLayout
             title="System & Integration Settings"
-            subtitle="Configure ISP profile, Sumopod QRIS, PPPoE usage tracking, Go-WhatsApp, Admin Telegram Bot, and Google Maps API"
+            subtitle="Configure ISP profile, Sumopod QRIS, PPPoE usage tracking, Go-WhatsApp, Admin Telegram Bot, and Leaflet Map"
             actions={
                 <>
                     <Link
@@ -516,27 +513,22 @@ export default function PaymentSettings({ settings, webhook_url }: Props) {
                         </div>
                     </section>
 
-                    {/* Google Maps JavaScript API */}
-                    <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm space-y-3">
-                        <div>
-                            <h3 className="text-base font-bold text-slate-900">Google Maps JavaScript API</h3>
-                            <p className="text-xs text-slate-500 mt-0.5">
-                                Used to pin customer coordinates on the map and auto-fill installation addresses (Maps
-                                JavaScript API + Geocoding API).
-                            </p>
-                        </div>
-                        <div>
-                            <label className={LABEL_CLS}>
-                                Google Maps API Key{' '}
-                                {settings.has_google_maps_api_key && <span className="text-emerald-600">(saved)</span>}
-                            </label>
-                            <input
-                                type="password"
-                                value={form.data.google_maps_api_key}
-                                onChange={(e) => form.setData('google_maps_api_key', e.target.value)}
-                                placeholder="AIza..."
-                                className={INPUT_CLS}
-                            />
+                    {/* Interactive Map (Leaflet + Google Maps Free Tiles) */}
+                    <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <h3 className="text-base font-bold text-slate-900">
+                                    Interactive Map (Leaflet JS + Google Maps Tiles)
+                                </h3>
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                    Customer installation map pinning uses Leaflet JS with free Google Maps tiles
+                                    (Roadmap, Hybrid, Satellite) and OpenStreetMap fallback &mdash; no Google Maps API
+                                    key required.
+                                </p>
+                            </div>
+                            <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-semibold text-emerald-700">
+                                Active &middot; Free (No API Key)
+                            </span>
                         </div>
                     </section>
 

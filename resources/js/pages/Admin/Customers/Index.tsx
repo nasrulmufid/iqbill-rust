@@ -1,6 +1,7 @@
 import { Link, router, useForm } from '@inertiajs/react';
 import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
+import LeafletMapPicker from '../../../components/LeafletMapPicker';
 import Modal from '../../../components/Modal';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
 import StatusBadge from '../../../components/StatusBadge';
@@ -661,6 +662,26 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                                     className={`${INPUT_CLS} font-mono`}
                                 />
                             </div>
+                            {showCreate && (
+                                <div className="sm:col-span-3">
+                                    <LeafletMapPicker
+                                        latitude={createForm.data.latitude}
+                                        longitude={createForm.data.longitude}
+                                        precision={7}
+                                        heightClass="h-60"
+                                        onChange={(lat, lng) => {
+                                            createForm.setData((prev) => ({
+                                                ...prev,
+                                                latitude: lat,
+                                                longitude: lng,
+                                            }));
+                                            if (lat && lng) {
+                                                setGeoNote('Map pin updated.');
+                                            }
+                                        }}
+                                    />
+                                </div>
+                            )}
                         </div>
                     </section>
 

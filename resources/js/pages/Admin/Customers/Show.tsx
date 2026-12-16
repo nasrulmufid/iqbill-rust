@@ -1,6 +1,7 @@
 import { Link, router, useForm } from '@inertiajs/react';
 import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
+import LeafletMapPicker from '../../../components/LeafletMapPicker';
 import Modal from '../../../components/Modal';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
@@ -281,6 +282,21 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
                                     value={profileForm.data.installation_address}
                                     onChange={(e) => profileForm.setData('installation_address', e.target.value)}
                                     className={INPUT_CLS}
+                                />
+                            </div>
+                            <div className="sm:col-span-2 lg:col-span-3">
+                                <LeafletMapPicker
+                                    latitude={profileForm.data.latitude}
+                                    longitude={profileForm.data.longitude}
+                                    precision={6}
+                                    heightClass="h-64"
+                                    onChange={(lat, lng) =>
+                                        profileForm.setData((prev) => ({
+                                            ...prev,
+                                            latitude: lat,
+                                            longitude: lng,
+                                        }))
+                                    }
                                 />
                             </div>
                         </div>
