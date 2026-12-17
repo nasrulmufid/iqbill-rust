@@ -491,7 +491,7 @@ export default function SubscriptionsIndex({
                             <input
                                 type="number"
                                 min={1}
-                                max={28}
+                                max={31}
                                 required
                                 value={form.data.billing_day}
                                 onChange={(e) => form.setData('billing_day', Number(e.target.value))}
@@ -503,7 +503,7 @@ export default function SubscriptionsIndex({
                             <input
                                 type="number"
                                 min={1}
-                                max={28}
+                                max={31}
                                 placeholder="Grace"
                                 value={form.data.isolir_day}
                                 onChange={(e) => form.setData('isolir_day', e.target.value)}

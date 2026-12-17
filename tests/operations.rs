@@ -508,14 +508,18 @@ async fn customer_import_reports_validation_failures_without_orphans_and_prevent
     let d_future = spreadsheets::format_date_dmy(billing::add_days(today, 20));
     let d_past = spreadsheets::format_date_dmy(billing::add_days(today, -1));
 
-    // Row 2: valid (no customer_code)
-    // Row 3: invalid expired_day -> must NOT create orphan customer
-    // Row 4: invalid package + invalid billing_day -> must NOT create orphan customer
-    // Row 5: duplicate service_username from Row 2 -> rejected
-    // Row 6: invalid phone + missing router_name -> rejected
+    // Row 2: valid (no customer_code, billing_day 31)
+    // Row 3: valid (billing_day 29)
+    // Row 4: valid (billing_day 30)
+    // Row 5: invalid expired_day -> must NOT create orphan customer
+    // Row 6: invalid package + invalid billing_day 99 -> must NOT create orphan customer
+    // Row 7: duplicate service_username from Row 2 -> rejected
+    // Row 8: invalid phone + missing router_name -> rejected
     let csv_data = format!(
         "customer_code,full_name,phone_whatsapp,installation_address,package_code,router_name,service_username,expired_day,billing_day\n\
-         ,Valid User,08123456789,Jl. Valid,{pkg_code},{router_name},pppoe.valid,{d_future},10\n\
+         ,Valid User,08123456789,Jl. Valid,{pkg_code},{router_name},pppoe.valid,{d_future},31\n\
+         ,Day 29 User,08123456788,Jl. Day29,{pkg_code},{router_name},pppoe.day29,{d_future},29\n\
+         ,Day 30 User,08123456787,Jl. Day30,{pkg_code},{router_name},pppoe.day30,{d_future},30\n\
          BAD-01,Bad Date User,08123456780,Jl. Bad,{pkg_code},{router_name},pppoe.baddate,32-13-2026,10\n\
          BAD-02,Bad Pkg User,08123456781,Jl. Bad,NO-SUCH-PKG,{router_name},pppoe.badpkg,{d_future},99\n\
          BAD-03,Dup User,08123456782,Jl. Dup,{pkg_code},{router_name},pppoe.valid,{d_future},10\n\
@@ -525,29 +529,29 @@ async fn customer_import_reports_validation_failures_without_orphans_and_prevent
     );
 
     let res = spreadsheets::import_customers("csv", csv_data.as_bytes()).await?;
-    assert_eq!(res.total_rows, 5);
-    assert_eq!(res.imported, 1);
+    assert_eq!(res.total_rows, 7);
+    assert_eq!(res.imported, 3);
     assert_eq!(res.updated, 0);
     assert_eq!(res.failed, 4);
     assert_eq!(res.failures.len(), 4);
 
-    assert_eq!(res.failures[0].row, 3);
+    assert_eq!(res.failures[0].row, 5);
     assert_eq!(res.failures[0].customer_code, "BAD-01");
     assert!(res.failures[0].reason.contains("expired_day"));
 
-    assert_eq!(res.failures[1].row, 4);
+    assert_eq!(res.failures[1].row, 6);
     assert!(res.failures[1].reason.contains("NO-SUCH-PKG"));
     assert!(res.failures[1].reason.contains("billing_day"));
 
-    assert_eq!(res.failures[2].row, 5);
+    assert_eq!(res.failures[2].row, 7);
     assert!(res.failures[2].reason.contains("duplicate service_username"));
 
-    assert_eq!(res.failures[3].row, 6);
+    assert_eq!(res.failures[3].row, 8);
     assert!(res.failures[3].reason.contains("phone_whatsapp"));
     assert!(res.failures[3].reason.contains("router_name"));
 
     // Failed rows must NOT leave orphan Customer records behind
-    assert_eq!(Customer::query().count().await?, 1);
+    assert_eq!(Customer::query().count().await?, 3);
 
     // Re-import the valid customer WITHOUT customer_code (matching via service_username) -> updates without duplicating
     let reimport_csv = format!(
@@ -563,7 +567,7 @@ async fn customer_import_reports_validation_failures_without_orphans_and_prevent
     assert_eq!(reimport_res.updated, 1);
     assert_eq!(reimport_res.isolated, 1);
     assert_eq!(reimport_res.invoices_created, 1);
-    assert_eq!(Customer::query().count().await?, 1);
+    assert_eq!(Customer::query().count().await?, 3);
 
     let updated_sub = Subscription::query()
         .filter(Subscription::service_username.eq("pppoe.valid"))

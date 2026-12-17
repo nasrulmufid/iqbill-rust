@@ -34,7 +34,7 @@ pub struct StoreSubscriptionForm {
     pub service_password: String,
     pub static_ip_address: Option<String>,
     pub isolir_profile_name: Option<String>,
-    #[validate(min_value(1), max_value(28))]
+    #[validate(min_value(1), max_value(31))]
     pub billing_day: i16,
     pub isolir_day: Option<i16>,
     #[serde(default = "default_true")]
@@ -54,7 +54,7 @@ pub struct UpdateSubscriptionForm {
     pub service_password: Option<String>,
     pub static_ip_address: Option<String>,
     pub isolir_profile_name: Option<String>,
-    #[validate(min_value(1), max_value(28))]
+    #[validate(min_value(1), max_value(31))]
     pub billing_day: i16,
     pub isolir_day: Option<i16>,
     #[serde(default = "default_true")]
@@ -266,7 +266,7 @@ pub async fn store(Valid(form): Valid<StoreSubscriptionForm>) -> laravel::Result
         invalid!(service_username => "PPPoE service username is already in use.");
     }
 
-    let isolir_day = form.isolir_day.map(|d| d.clamp(1, 28));
+    let isolir_day = form.isolir_day.map(|d| d.clamp(1, 31));
     let activated_at = if form.status == SubscriptionStatus::Active {
         Some(laravel::now())
     } else {
@@ -318,7 +318,7 @@ pub async fn update(
     }
 
     let password_update = clean_opt(form.service_password);
-    let isolir_day = form.isolir_day.map(|d| d.clamp(1, 28));
+    let isolir_day = form.isolir_day.map(|d| d.clamp(1, 31));
 
     update!(subscription {
         package_id: form.package_id,

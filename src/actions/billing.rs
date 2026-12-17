@@ -780,8 +780,8 @@ pub async fn register_customer(
 
     if let (Some(pkg_id), Some(router_id)) = (input.package_id, input.mikrotik_router_id) {
         let today = today_jakarta();
-        let billing_day = input.billing_day.unwrap_or(i16::from(today.day())).clamp(1, 28);
-        let isolir_day = input.isolir_day.map(|d| d.clamp(1, 28)).unwrap_or(billing_day);
+        let billing_day = input.billing_day.unwrap_or(i16::from(today.day())).clamp(1, 31);
+        let isolir_day = input.isolir_day.map(|d| d.clamp(1, 31)).unwrap_or(billing_day);
         let is_cash = input.payment_method == "cash";
 
         let pppoe_username = input

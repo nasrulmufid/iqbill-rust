@@ -90,11 +90,11 @@ pub async fn isolate_overdue_subscriptions() -> laravel::Result<usize> {
             continue;
         };
 
-        // Respect custom per-subscription isolir_day if configured within same month
+        // Respect custom per-subscription isolir_day if configured within same month (clamped for shorter months)
         if let Some(iso_day) = sub.isolir_day
             && inv.due_date.year() == today.year()
             && inv.due_date.month() == today.month()
-            && i16::from(today.day()) < iso_day
+            && i16::from(today.day()) < iso_day.min(i16::from(today.days_in_month()))
         {
             continue;
         }

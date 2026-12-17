@@ -496,9 +496,9 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
 
             if !raw_billing_day.is_empty() {
                 match raw_billing_day.parse::<i16>() {
-                    Ok(d) if (1..=28).contains(&d) => parsed_billing_day = Some(d),
+                    Ok(d) if (1..=31).contains(&d) => parsed_billing_day = Some(d),
                     _ => row_issues.push(format!(
-                        "billing_day '{raw_billing_day}' must be a number between 1 and 28"
+                        "billing_day '{raw_billing_day}' must be a number between 1 and 31"
                     )),
                 }
             }
@@ -670,8 +670,8 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
 
         if let (Some(pkg), Some(router)) = (validated_pkg, validated_router) {
             let default_billing_day = expired_date
-                .map(|d| i16::from(d.day()).clamp(1, 28))
-                .unwrap_or_else(|| i16::from(today.day()).clamp(1, 28));
+                .map(|d| i16::from(d.day()).clamp(1, 31))
+                .unwrap_or_else(|| i16::from(today.day()).clamp(1, 31));
             let default_isolir_day = expired_date
                 .map(|d| i16::from(d.day()).clamp(1, 31))
                 .unwrap_or(default_billing_day);

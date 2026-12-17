@@ -947,11 +947,11 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                             </div>
                             <div className="grid grid-cols-2 gap-2">
                                 <div>
-                                    <label className={LABEL_CLS}>Isolation Day (1-28)</label>
+                                    <label className={LABEL_CLS}>Isolation Day (1-31)</label>
                                     <input
                                         type="number"
                                         min={1}
-                                        max={28}
+                                        max={31}
                                         placeholder="Grace"
                                         value={createForm.data.isolir_day}
                                         onChange={(e) => createForm.setData('isolir_day', e.target.value)}
