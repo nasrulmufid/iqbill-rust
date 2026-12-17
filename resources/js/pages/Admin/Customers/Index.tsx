@@ -1,5 +1,5 @@
-import { Link, router, useForm } from '@inertiajs/react';
-import { type FormEvent, useMemo, useState } from 'react';
+import { Link, router, useForm, usePage } from '@inertiajs/react';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import LeafletMapPicker from '../../../components/LeafletMapPicker';
 import Modal from '../../../components/Modal';
@@ -27,6 +27,24 @@ type SelectOption = {
     extra: string | null;
 };
 
+type ImportRowFailure = {
+    row: number;
+    customer_code: string;
+    full_name: string;
+    service_username: string;
+    reason: string;
+};
+
+type ImportReport = {
+    total_rows: number;
+    imported: number;
+    updated: number;
+    failed: number;
+    isolated: number;
+    invoices_created: number;
+    failures: ImportRowFailure[];
+};
+
 type Props = {
     customers: CustomerListItem[];
     pagination: PaginationMeta;
@@ -38,6 +56,62 @@ type Props = {
 const LABEL_CLS = 'block text-xs font-medium text-slate-700';
 const INPUT_CLS = 'mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900';
 
+function parseImportReport(raw: unknown): ImportReport | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.failed !== 'number' || !Array.isArray(obj.failures)) return null;
+    return {
+        total_rows: typeof obj.total_rows === 'number' ? obj.total_rows : 0,
+        imported: typeof obj.imported === 'number' ? obj.imported : 0,
+        updated: typeof obj.updated === 'number' ? obj.updated : 0,
+        failed: obj.failed,
+        isolated: typeof obj.isolated === 'number' ? obj.isolated : 0,
+        invoices_created: typeof obj.invoices_created === 'number' ? obj.invoices_created : 0,
+        failures: obj.failures
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+                row: typeof item.row === 'number' ? item.row : 0,
+                customer_code: typeof item.customer_code === 'string' ? item.customer_code : '',
+                full_name: typeof item.full_name === 'string' ? item.full_name : '',
+                service_username: typeof item.service_username === 'string' ? item.service_username : '',
+                reason: typeof item.reason === 'string' ? item.reason : '',
+            })),
+    };
+}
+
+function escapeCsvCell(value: string): string {
+    const safe = /^[=+\-@\t\r]/.test(value.trimStart()) ? `'${value}` : value;
+    if (/[",\r\n]/.test(safe)) {
+        return `"${safe.replace(/"/g, '""')}"`;
+    }
+    return safe;
+}
+
+function downloadFailedRowsCsv(report: ImportReport) {
+    const header = ['row', 'customer_code', 'full_name', 'service_username', 'reason'];
+    const lines = [
+        header.join(','),
+        ...report.failures.map((f) =>
+            [
+                String(f.row),
+                escapeCsvCell(f.customer_code),
+                escapeCsvCell(f.full_name),
+                escapeCsvCell(f.service_username),
+                escapeCsvCell(f.reason),
+            ].join(','),
+        ),
+    ];
+    const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `customer-import-failed-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+}
+
 function normalizeWhatsappInput(raw: string): string {
     const digits = raw.replace(/\D/g, '');
     if (digits.startsWith('0')) return `62${digits.slice(1)}`;
@@ -46,12 +120,21 @@ function normalizeWhatsappInput(raw: string): string {
 }
 
 export default function CustomersIndex({ customers, pagination, search: initialSearch, packages, routers }: Props) {
+    const page = usePage();
+    const flashedImportReport = useMemo(() => parseImportReport(page.flash?.import_report), [page.flash]);
+    const [importReport, setImportReport] = useState<ImportReport | null>(flashedImportReport);
     const [search, setSearch] = useState(initialSearch);
     const [showCreate, setShowCreate] = useState(false);
     const [showBulk, setShowBulk] = useState(false);
     const [showImport, setShowImport] = useState(false);
     const [selectedIds, setSelectedIds] = useState<number[]>([]);
     const [geoNote, setGeoNote] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (flashedImportReport) {
+            setImportReport(flashedImportReport);
+        }
+    }, [flashedImportReport]);
 
     // Bulk modal local direction + positive day count
     const [bulkDirection, setBulkDirection] = useState<'extend' | 'reduce'>('extend');
@@ -298,31 +381,142 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                 {showImport && (
                     <form
                         onSubmit={handleImport}
-                        className="bg-white rounded-2xl border border-slate-200/80 p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm"
+                        className="bg-white rounded-2xl border border-slate-200/80 p-4 space-y-2.5 shadow-sm"
                     >
-                        <div className="flex flex-wrap items-center gap-3">
-                            <input
-                                type="file"
-                                accept=".xlsx,.csv"
-                                required
-                                onChange={(e) => importForm.setData('file', e.target.files?.[0] ?? null)}
-                                className="text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-indigo-700 hover:file:bg-indigo-100"
-                            />
-                            <button
-                                type="submit"
-                                disabled={importForm.processing}
-                                className="rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-3">
+                                <input
+                                    type="file"
+                                    accept=".xlsx,.csv"
+                                    required
+                                    onChange={(e) => importForm.setData('file', e.target.files?.[0] ?? null)}
+                                    className="text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-indigo-700 hover:file:bg-indigo-100"
+                                />
+                                <button
+                                    type="submit"
+                                    disabled={importForm.processing}
+                                    className="rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                                >
+                                    {importForm.processing ? 'Importing...' : 'Upload & Import'}
+                                </button>
+                            </div>
+                            <a
+                                href="/admin/customers/import-template"
+                                className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 hover:underline"
                             >
-                                {importForm.processing ? 'Importing...' : 'Upload & Import'}
-                            </button>
+                                Download .xlsx Template
+                            </a>
                         </div>
-                        <a
-                            href="/admin/customers/import-template"
-                            className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 hover:underline"
-                        >
-                            Download .xlsx Template
-                        </a>
+                        {importForm.errors.file && (
+                            <p className="text-xs font-medium text-rose-600">{importForm.errors.file}</p>
+                        )}
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                            Migrasi billing lama: isi kolom{' '}
+                            <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-slate-700">
+                                expired_day
+                            </code>{' '}
+                            dengan tanggal lengkap (<code className="font-mono">DD-MM-YYYY</code>, mis.{' '}
+                            <code className="font-mono">16-12-2026</code>). Jika sudah lewat hari ini layanan otomatis{' '}
+                            <strong className="text-slate-700">Isolated</strong> + invoice{' '}
+                            <strong className="text-slate-700">Overdue</strong>; jika masuk{' '}
+                            <strong className="text-slate-700">H-7</strong> invoice otomatis terbit; jika &gt; H-7
+                            invoice diterbitkan otomatis oleh scheduler saat H-7. Kolom{' '}
+                            <code className="font-mono">billing_day</code> &amp;{' '}
+                            <code className="font-mono">isolir_day</code> adalah tanggal siklus bulanan (opsional jika{' '}
+                            <code className="font-mono">expired_day</code> diisi).
+                        </p>
                     </form>
+                )}
+
+                {/* Import Validation Report */}
+                {importReport && importReport.failed > 0 && (
+                    <div className="rounded-2xl border border-rose-200 bg-white shadow-sm overflow-hidden">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-100 bg-rose-50/70 px-5 py-3.5">
+                            <div>
+                                <h3 className="text-sm font-bold text-rose-900">
+                                    Laporan Validasi Import ({importReport.failed} baris gagal dari{' '}
+                                    {importReport.total_rows} baris)
+                                </h3>
+                                <p className="mt-0.5 text-xs text-rose-700">
+                                    Baru: <strong>{importReport.imported}</strong> &middot; Diperbarui:{' '}
+                                    <strong>{importReport.updated}</strong> &middot; Isolated:{' '}
+                                    <strong>{importReport.isolated}</strong> &middot; Invoice terbit:{' '}
+                                    <strong>{importReport.invoices_created}</strong> &middot; Gagal:{' '}
+                                    <strong>{importReport.failed}</strong>. Baris yang gagal tidak disimpan agar data
+                                    tetap konsisten.
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                {importReport.failures.length > 0 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => downloadFailedRowsCsv(importReport)}
+                                        className="rounded-xl border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 transition cursor-pointer"
+                                    >
+                                        Download Baris Gagal (.csv)
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => setImportReport(null)}
+                                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+                                >
+                                    Tutup
+                                </button>
+                            </div>
+                        </div>
+
+                        {importReport.failures.length > 0 && (
+                            <div className="max-h-72 overflow-auto">
+                                <table className="min-w-full divide-y divide-slate-200 text-xs">
+                                    <thead className="bg-slate-50 sticky top-0">
+                                        <tr>
+                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
+                                                Baris
+                                            </th>
+                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
+                                                Customer Code
+                                            </th>
+                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
+                                                Full Name
+                                            </th>
+                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
+                                                PPPoE Username
+                                            </th>
+                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
+                                                Alasan Gagal Validasi
+                                            </th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 bg-white">
+                                        {importReport.failures.map((item, idx) => (
+                                            <tr key={`${item.row}-${idx}`} className="hover:bg-rose-50/40">
+                                                <td className="px-4 py-2 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                                                    #{item.row}
+                                                </td>
+                                                <td className="px-4 py-2 font-mono text-slate-700 whitespace-nowrap">
+                                                    {item.customer_code || '-'}
+                                                </td>
+                                                <td className="px-4 py-2 text-slate-800 whitespace-nowrap">
+                                                    {item.full_name || '-'}
+                                                </td>
+                                                <td className="px-4 py-2 font-mono text-slate-700 whitespace-nowrap">
+                                                    {item.service_username || '-'}
+                                                </td>
+                                                <td className="px-4 py-2 text-rose-700">{item.reason}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                        {importReport.failed > importReport.failures.length && (
+                            <div className="border-t border-rose-100 bg-rose-50/50 px-5 py-2 text-[11px] text-rose-700">
+                                Menampilkan {importReport.failures.length} dari total {importReport.failed} baris yang
+                                gagal.
+                            </div>
+                        )}
+                    </div>
                 )}
 
                 {/* Search & Filter Card */}

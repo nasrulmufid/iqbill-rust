@@ -123,7 +123,7 @@ pub fn calculate_gateway_fee(base: Decimal) -> Decimal {
 }
 
 fn resolve_isolir_day_date(period_start: Date, isolir_day: i16) -> Date {
-    let target_day = isolir_day.clamp(1, 28) as i8;
+    let target_day = isolir_day.clamp(1, 31) as i8;
     let clamped = target_day.min(period_start.days_in_month());
     let candidate = Date::new(period_start.year(), period_start.month(), clamped)
         .unwrap_or(period_start);
@@ -139,6 +139,14 @@ fn resolve_isolir_day_date(period_start: Date, isolir_day: i16) -> Date {
 
 pub async fn issue_invoice_for_subscription(
     subscription: &Subscription,
+) -> laravel::Result<Option<Invoice>> {
+    issue_invoice_with_options(subscription, None, None).await
+}
+
+pub async fn issue_invoice_with_options(
+    subscription: &Subscription,
+    due_date_override: Option<Date>,
+    initial_status: Option<InvoiceStatus>,
 ) -> laravel::Result<Option<Invoice>> {
     let settings = CompanySetting::current().await?;
     let package = Package::find_or_fail(subscription.package_id).await?;
@@ -171,10 +179,14 @@ pub async fn issue_invoice_for_subscription(
     };
     let total_amount = base + gateway_fee_charged.clone();
 
-    let due_date = match subscription.isolir_day {
-        Some(day) => resolve_isolir_day_date(period_start, day),
-        None => add_days(period_start, i64::from(settings.default_due_days)),
+    let due_date = match due_date_override {
+        Some(explicit) => explicit,
+        None => match subscription.isolir_day {
+            Some(day) => resolve_isolir_day_date(period_start, day),
+            None => add_days(period_start, i64::from(settings.default_due_days)),
+        },
     };
+    let status = initial_status.unwrap_or(InvoiceStatus::Unpaid);
 
     let tmp_number = format!("TMP-{}", lstr::uuid());
     let public_token = lstr::random(32);
@@ -191,7 +203,7 @@ pub async fn issue_invoice_for_subscription(
         gateway_fee_charged,
         total_amount,
         payment_attempt_count: 0,
-        status: InvoiceStatus::Unpaid,
+        status,
         due_date,
         paid_at: None::<Timestamp>,
         cancelled_reason: None::<String>,

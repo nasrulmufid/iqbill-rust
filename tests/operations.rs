@@ -265,3 +265,312 @@ async fn customer_spreadsheet_export_template_import_and_formula_neutralization(
 
     Ok(())
 }
+
+#[test]
+fn parse_expired_date_supports_common_migration_formats_and_excel_serials() {
+    use laravel::time::civil::Date;
+
+    assert_eq!(
+        spreadsheets::parse_expired_date("16-12-2026").unwrap(),
+        Date::constant(2026, 12, 16)
+    );
+    assert_eq!(
+        spreadsheets::parse_expired_date("16/12/2026").unwrap(),
+        Date::constant(2026, 12, 16)
+    );
+    assert_eq!(
+        spreadsheets::parse_expired_date("2026-12-16").unwrap(),
+        Date::constant(2026, 12, 16)
+    );
+    assert_eq!(
+        spreadsheets::parse_expired_date("2026/12/16").unwrap(),
+        Date::constant(2026, 12, 16)
+    );
+    assert_eq!(
+        spreadsheets::parse_expired_date("2026-12-16T00:00:00").unwrap(),
+        Date::constant(2026, 12, 16)
+    );
+    assert_eq!(
+        spreadsheets::parse_expired_date("46372").unwrap(),
+        Date::constant(2026, 12, 16)
+    );
+    assert!(spreadsheets::parse_expired_date("not-a-date").is_err());
+    assert!(spreadsheets::parse_expired_date("32-13-2026").is_err());
+}
+
+#[laravel::test]
+async fn customer_migration_import_with_expired_day_handles_isolation_h7_and_reimport(
+    _app: Application,
+) -> laravel::Result<()> {
+    use app::actions::billing;
+    use app::console;
+    use app::models::{Invoice, InvoiceStatus, Subscription, SubscriptionStatus};
+    use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
+
+    let pkg = create!(Package::factory() {
+        code: "MIG-20M",
+        name: "Migration 20M",
+    })
+    .await?;
+    let router = create!(MikrotikRouter::factory() {
+        name: "NAS-MIG-01",
+    })
+    .await?;
+
+    let today = billing::today_jakarta();
+    let expired_past = billing::add_days(today, -1);
+    let within_h7 = billing::add_days(today, 3);
+    let future_beyond_h7 = billing::add_days(today, 20);
+
+    let csv_data = format!(
+        "customer_code,full_name,phone_whatsapp,installation_address,package_code,router_name,service_username,service_password,expired_day,auto_isolate\n\
+         MIG-001,Pelanggan Isolir,08111111111,Jl. Satu,{pkg_code},{router_name},pppoe.isolir,pass1,{d_past},1\n\
+         MIG-002,Pelanggan H7,08122222222,Jl. Dua,{pkg_code},{router_name},pppoe.h7,pass2,{d_h7},1\n\
+         MIG-003,Pelanggan Aman,08133333333,Jl. Tiga,{pkg_code},{router_name},pppoe.aman,pass3,{d_future},1\n\
+         MIG-004,Pelanggan VIP,08144444444,Jl. Empat,{pkg_code},{router_name},pppoe.vip,pass4,{d_past},0\n",
+        pkg_code = pkg.code,
+        router_name = router.name,
+        d_past = spreadsheets::format_date_dmy(expired_past),
+        d_h7 = spreadsheets::format_date_dmy(within_h7),
+        d_future = spreadsheets::format_date_dmy(future_beyond_h7),
+    );
+
+    let result = spreadsheets::import_customers("csv", csv_data.as_bytes()).await?;
+    assert!(result.errors.is_empty(), "unexpected errors: {:?}", result.errors);
+    assert_eq!(result.imported, 4);
+    assert_eq!(result.isolated, 1);
+    assert_eq!(result.invoices_created, 3);
+
+    // 1. Expired + auto_isolate=1 -> Isolated + Overdue invoice with due_date = expired_past
+    let sub_isolir = Subscription::query()
+        .filter(Subscription::service_username.eq("pppoe.isolir"))
+        .first()
+        .await?
+        .expect("sub_isolir");
+    assert_eq!(sub_isolir.status, SubscriptionStatus::Isolated);
+    assert!(sub_isolir.isolated_at.is_some());
+    assert_eq!(sub_isolir.next_billing_date, expired_past);
+    assert_eq!(sub_isolir.mikrotik_pending_action.as_deref(), Some("isolate"));
+
+    let inv_isolir = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub_isolir.id))
+        .first()
+        .await?
+        .expect("inv_isolir");
+    assert_eq!(inv_isolir.status, InvoiceStatus::Overdue);
+    assert_eq!(inv_isolir.due_date, expired_past);
+
+    // Paying the imported overdue invoice restores service and extends active period by 1 month
+    let (paid_inv, _payment) = billing::receive_cash(&sub_isolir, Some(&inv_isolir), None, None).await?;
+    assert_eq!(paid_inv.status, InvoiceStatus::Paid);
+    let restored_sub = Subscription::find_or_fail(sub_isolir.id).await?;
+    assert_eq!(restored_sub.status, SubscriptionStatus::Active);
+    assert_eq!(
+        restored_sub.next_billing_date,
+        billing::add_month_no_overflow(expired_past)
+    );
+
+    // 2. Within H-7 -> Active + Unpaid invoice with due_date = within_h7
+    let sub_h7 = Subscription::query()
+        .filter(Subscription::service_username.eq("pppoe.h7"))
+        .first()
+        .await?
+        .expect("sub_h7");
+    assert_eq!(sub_h7.status, SubscriptionStatus::Active);
+    assert_eq!(sub_h7.next_billing_date, within_h7);
+    let inv_h7 = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub_h7.id))
+        .first()
+        .await?
+        .expect("inv_h7");
+    assert_eq!(inv_h7.status, InvoiceStatus::Unpaid);
+    assert_eq!(inv_h7.due_date, within_h7);
+
+    // 3. Future beyond H-7 -> Active + 0 invoices at import time (and generate_due_invoices skips it)
+    let sub_future = Subscription::query()
+        .filter(Subscription::service_username.eq("pppoe.aman"))
+        .first()
+        .await?
+        .expect("sub_future");
+    assert_eq!(sub_future.status, SubscriptionStatus::Active);
+    assert_eq!(sub_future.next_billing_date, future_beyond_h7);
+    assert_eq!(
+        Invoice::query()
+            .filter(Invoice::subscription_id.eq(sub_future.id))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(console::billing::generate_due_invoices().await?, 0);
+
+    // 4. Expired + auto_isolate=0 -> stays Active, still gets Overdue invoice
+    let sub_vip = Subscription::query()
+        .filter(Subscription::service_username.eq("pppoe.vip"))
+        .first()
+        .await?
+        .expect("sub_vip");
+    assert_eq!(sub_vip.status, SubscriptionStatus::Active);
+    assert_eq!(sub_vip.next_billing_date, expired_past);
+    let inv_vip = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub_vip.id))
+        .first()
+        .await?
+        .expect("inv_vip");
+    assert_eq!(inv_vip.status, InvoiceStatus::Overdue);
+
+    // 5. Re-import updates existing subscription's expired_day and isolates if now past due
+    let reimport_csv = format!(
+        "customer_code,full_name,phone_whatsapp,installation_address,package_code,router_name,service_username,expired_day,auto_isolate\n\
+         MIG-003,Pelanggan Aman,08133333333,Jl. Tiga,{pkg_code},{router_name},pppoe.aman,{d_past},1\n",
+        pkg_code = pkg.code,
+        router_name = router.name,
+        d_past = spreadsheets::format_date_dmy(expired_past),
+    );
+    let reimport_res = spreadsheets::import_customers("csv", reimport_csv.as_bytes()).await?;
+    assert!(reimport_res.errors.is_empty());
+    assert_eq!(reimport_res.updated, 1);
+    assert_eq!(reimport_res.isolated, 1);
+    assert_eq!(reimport_res.invoices_created, 1);
+
+    let sub_future_updated = Subscription::find_or_fail(sub_future.id).await?;
+    assert_eq!(sub_future_updated.status, SubscriptionStatus::Isolated);
+    assert_eq!(sub_future_updated.next_billing_date, expired_past);
+
+    // 6. Native XLSX Excel date cell import works cleanly (day 30 also keeps exact due_date)
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    let headers = [
+        "customer_code",
+        "full_name",
+        "phone_whatsapp",
+        "installation_address",
+        "package_code",
+        "router_name",
+        "service_username",
+        "expired_day",
+    ];
+    for (c, h) in headers.iter().enumerate() {
+        ws.write_string(0, c as u16, *h).unwrap();
+    }
+    ws.write_string(1, 0, "MIG-XLS-1").unwrap();
+    ws.write_string(1, 1, "Excel Date User").unwrap();
+    ws.write_string(1, 2, "08155555555").unwrap();
+    ws.write_string(1, 3, "Jl. Excel 1").unwrap();
+    ws.write_string(1, 4, &pkg.code).unwrap();
+    ws.write_string(1, 5, &router.name).unwrap();
+    ws.write_string(1, 6, "pppoe.xlsdate").unwrap();
+    let date_fmt = Format::new().set_num_format("dd-mm-yyyy");
+    let excel_dt = ExcelDateTime::from_ymd(
+        expired_past.year() as u16,
+        expired_past.month() as u8,
+        expired_past.day() as u8,
+    )
+    .unwrap();
+    ws.write_datetime_with_format(1, 7, &excel_dt, &date_fmt)
+        .unwrap();
+    let xlsx_bytes = wb.save_to_buffer().unwrap();
+
+    let xls_res = spreadsheets::import_customers("xlsx", &xlsx_bytes).await?;
+    assert!(xls_res.errors.is_empty(), "xlsx errors: {:?}", xls_res.errors);
+    assert_eq!(xls_res.imported, 1);
+    assert_eq!(xls_res.isolated, 1);
+    assert_eq!(xls_res.invoices_created, 1);
+
+    let sub_xls = Subscription::query()
+        .filter(Subscription::service_username.eq("pppoe.xlsdate"))
+        .first()
+        .await?
+        .expect("sub_xls");
+    assert_eq!(sub_xls.next_billing_date, expired_past);
+    assert_eq!(sub_xls.status, SubscriptionStatus::Isolated);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn customer_import_reports_validation_failures_without_orphans_and_prevents_reimport_duplicates(
+    _app: Application,
+) -> laravel::Result<()> {
+    use app::actions::billing;
+    use app::models::{Subscription, SubscriptionStatus};
+
+    let pkg = create!(Package::factory() {
+        code: "VAL-20M",
+        name: "Validation 20M",
+    })
+    .await?;
+    let router = create!(MikrotikRouter::factory() {
+        name: "NAS-VAL-01",
+    })
+    .await?;
+
+    let today = billing::today_jakarta();
+    let d_future = spreadsheets::format_date_dmy(billing::add_days(today, 20));
+    let d_past = spreadsheets::format_date_dmy(billing::add_days(today, -1));
+
+    // Row 2: valid (no customer_code)
+    // Row 3: invalid expired_day -> must NOT create orphan customer
+    // Row 4: invalid package + invalid billing_day -> must NOT create orphan customer
+    // Row 5: duplicate service_username from Row 2 -> rejected
+    // Row 6: invalid phone + missing router_name -> rejected
+    let csv_data = format!(
+        "customer_code,full_name,phone_whatsapp,installation_address,package_code,router_name,service_username,expired_day,billing_day\n\
+         ,Valid User,08123456789,Jl. Valid,{pkg_code},{router_name},pppoe.valid,{d_future},10\n\
+         BAD-01,Bad Date User,08123456780,Jl. Bad,{pkg_code},{router_name},pppoe.baddate,32-13-2026,10\n\
+         BAD-02,Bad Pkg User,08123456781,Jl. Bad,NO-SUCH-PKG,{router_name},pppoe.badpkg,{d_future},99\n\
+         BAD-03,Dup User,08123456782,Jl. Dup,{pkg_code},{router_name},pppoe.valid,{d_future},10\n\
+         BAD-04,Bad Phone User,123,Jl. Short,{pkg_code},,pppoe.norouter,{d_future},10\n",
+        pkg_code = pkg.code,
+        router_name = router.name,
+    );
+
+    let res = spreadsheets::import_customers("csv", csv_data.as_bytes()).await?;
+    assert_eq!(res.total_rows, 5);
+    assert_eq!(res.imported, 1);
+    assert_eq!(res.updated, 0);
+    assert_eq!(res.failed, 4);
+    assert_eq!(res.failures.len(), 4);
+
+    assert_eq!(res.failures[0].row, 3);
+    assert_eq!(res.failures[0].customer_code, "BAD-01");
+    assert!(res.failures[0].reason.contains("expired_day"));
+
+    assert_eq!(res.failures[1].row, 4);
+    assert!(res.failures[1].reason.contains("NO-SUCH-PKG"));
+    assert!(res.failures[1].reason.contains("billing_day"));
+
+    assert_eq!(res.failures[2].row, 5);
+    assert!(res.failures[2].reason.contains("duplicate service_username"));
+
+    assert_eq!(res.failures[3].row, 6);
+    assert!(res.failures[3].reason.contains("phone_whatsapp"));
+    assert!(res.failures[3].reason.contains("router_name"));
+
+    // Failed rows must NOT leave orphan Customer records behind
+    assert_eq!(Customer::query().count().await?, 1);
+
+    // Re-import the valid customer WITHOUT customer_code (matching via service_username) -> updates without duplicating
+    let reimport_csv = format!(
+        "customer_code,full_name,phone_whatsapp,installation_address,package_code,router_name,service_username,expired_day\n\
+         ,Valid User Updated,08123456789,Jl. Valid Baru,{pkg_code},{router_name},pppoe.valid,{d_past}\n",
+        pkg_code = pkg.code,
+        router_name = router.name,
+    );
+
+    let reimport_res = spreadsheets::import_customers("csv", reimport_csv.as_bytes()).await?;
+    assert_eq!(reimport_res.failed, 0);
+    assert_eq!(reimport_res.imported, 0);
+    assert_eq!(reimport_res.updated, 1);
+    assert_eq!(reimport_res.isolated, 1);
+    assert_eq!(reimport_res.invoices_created, 1);
+    assert_eq!(Customer::query().count().await?, 1);
+
+    let updated_sub = Subscription::query()
+        .filter(Subscription::service_username.eq("pppoe.valid"))
+        .first()
+        .await?
+        .expect("updated sub");
+    assert_eq!(updated_sub.status, SubscriptionStatus::Isolated);
+
+    Ok(())
+}

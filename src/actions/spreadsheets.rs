@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use calamine::{Data, Reader, Xlsx};
@@ -6,13 +6,15 @@ use laravel::model::{create, update};
 use laravel::numeric::Decimal;
 use laravel::time::{Timestamp, civil::Date};
 use rust_xlsxwriter::Workbook;
+use serde::Serialize;
 
 use crate::actions::billing::{
-    default_portal_username, generate_unique_customer_code, normalize_whatsapp_phone, today_jakarta,
+    add_days, default_portal_username, generate_unique_customer_code, issue_invoice_with_options,
+    normalize_whatsapp_phone, today_jakarta,
 };
 use crate::models::{
-    Customer, Invoice, MikrotikRouter, Package, Payment, PaymentStatus, Subscription,
-    SubscriptionStatus, User, UserRole,
+    CompanySetting, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, Payment,
+    PaymentStatus, Subscription, SubscriptionStatus, User, UserRole,
 };
 
 const MAX_IMPORT_ROWS: usize = 5000;
@@ -71,6 +73,7 @@ pub async fn export_customers_xlsx() -> laravel::Result<Vec<u8>> {
         "Package",
         "Router",
         "PPPoE Username",
+        "Expired Day",
         "Isolir Day",
         "Auto Isolate",
         "Service Status",
@@ -103,6 +106,8 @@ pub async fn export_customers_xlsx() -> laravel::Result<Vec<u8>> {
             neutralize_spreadsheet_cell(pkg_code),
             neutralize_spreadsheet_cell(router_name),
             neutralize_spreadsheet_cell(sub.map(|s| s.service_username.as_str()).unwrap_or("")),
+            sub.map(|s| format_date_dmy(s.next_billing_date))
+                .unwrap_or_default(),
             sub.and_then(|s| s.isolir_day)
                 .map(|d| d.to_string())
                 .unwrap_or_default(),
@@ -138,6 +143,7 @@ pub async fn customer_template_xlsx() -> laravel::Result<Vec<u8>> {
         .await?
         .map(|r| r.name)
         .unwrap_or_else(|| "NAS-CORE-01".to_string());
+    let sample_expired = format_date_dmy(add_days(today_jakarta(), 30));
 
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
@@ -151,6 +157,7 @@ pub async fn customer_template_xlsx() -> laravel::Result<Vec<u8>> {
         "router_name",
         "service_username",
         "service_password",
+        "expired_day",
         "billing_day",
         "isolir_day",
         "auto_isolate",
@@ -165,6 +172,7 @@ pub async fn customer_template_xlsx() -> laravel::Result<Vec<u8>> {
         default_router.as_str(),
         "example.pppoe",
         "secret123",
+        sample_expired.as_str(),
         "10",
         "10",
         "1",
@@ -186,10 +194,123 @@ pub async fn customer_template_xlsx() -> laravel::Result<Vec<u8>> {
         .map_err(|e| laravel::abort_with(500, format!("XLSX save error: {e}")))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportRowFailure {
+    pub row: usize,
+    pub customer_code: String,
+    pub full_name: String,
+    pub service_username: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ImportResult {
+    pub total_rows: usize,
     pub imported: usize,
     pub updated: usize,
+    pub failed: usize,
+    pub isolated: usize,
+    pub invoices_created: usize,
     pub errors: Vec<String>,
+    pub failures: Vec<ImportRowFailure>,
+}
+
+pub fn format_date_dmy(date: Date) -> String {
+    format!("{:02}-{:02}-{:04}", date.day(), date.month(), date.year())
+}
+
+pub fn excel_serial_to_date(serial: f64) -> Option<Date> {
+    if !serial.is_finite() || serial < 1.0 || serial > 2958465.0 {
+        return None;
+    }
+    // Excel's 1900 date system treats 1900 as a leap year; 1899-12-30 aligns all dates >= 1900-03-01...
+    let epoch = Date::constant(1899, 12, 30);
+    Some(add_days(epoch, serial.floor() as i64))
+}
+
+pub fn parse_expired_date(raw: &str) -> Result<Date, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty date".to_string());
+    }
+
+    // Strip optional time portion from ISO strings such as "2026-12-16T00:00:00" or "16-12-2026 00:00"...
+    let date_part = trimmed
+        .split(['T', ' '])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+
+    if let Ok(date) = date_part.parse::<Date>() {
+        return Ok(date);
+    }
+
+    let sep = if date_part.contains('-') {
+        Some('-')
+    } else if date_part.contains('/') {
+        Some('/')
+    } else {
+        None
+    };
+
+    if let Some(sep) = sep {
+        let parts: Vec<&str> = date_part.split(sep).collect();
+        if parts.len() == 3
+            && let (Ok(a), Ok(b), Ok(c)) = (
+                parts[0].parse::<i32>(),
+                parts[1].parse::<i32>(),
+                parts[2].parse::<i32>(),
+            )
+        {
+            let (year, month, day) = if parts[0].len() == 4 {
+                (a, b, c)
+            } else if parts[2].len() == 4 {
+                (c, b, a)
+            } else {
+                return Err(format!(
+                    "invalid date '{trimmed}' (use DD-MM-YYYY or YYYY-MM-DD)"
+                ));
+            };
+
+            if let (Ok(y), Ok(m), Ok(d)) = (
+                i16::try_from(year),
+                i8::try_from(month),
+                i8::try_from(day),
+            ) && let Ok(date) = Date::new(y, m, d)
+            {
+                return Ok(date);
+            }
+        }
+    }
+
+    if let Ok(serial) = date_part.parse::<f64>()
+        && let Some(date) = excel_serial_to_date(serial)
+    {
+        return Ok(date);
+    }
+
+    Err(format!(
+        "invalid date '{trimmed}' (use DD-MM-YYYY or YYYY-MM-DD)"
+    ))
+}
+
+fn push_row_failure(
+    errors: &mut Vec<String>,
+    failures: &mut Vec<ImportRowFailure>,
+    row: usize,
+    customer_code: &str,
+    full_name: &str,
+    service_username: &str,
+    reason: String,
+) {
+    errors.push(format!("Row {row}: {reason}"));
+    failures.push(ImportRowFailure {
+        row,
+        customer_code: customer_code.to_string(),
+        full_name: full_name.to_string(),
+        service_username: service_username.to_string(),
+        reason,
+    });
 }
 
 pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<ImportResult> {
@@ -200,18 +321,43 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
     };
 
     if rows.len() < 2 {
+        let reason = "File is empty or contains header row only.".to_string();
         return Ok(ImportResult {
+            total_rows: 0,
             imported: 0,
             updated: 0,
-            errors: vec!["File is empty or contains header row only.".to_string()],
+            failed: 1,
+            isolated: 0,
+            invoices_created: 0,
+            errors: vec![reason.clone()],
+            failures: vec![ImportRowFailure {
+                row: 1,
+                customer_code: String::new(),
+                full_name: String::new(),
+                service_username: String::new(),
+                reason,
+            }],
         });
     }
 
-    if rows.len() - 1 > MAX_IMPORT_ROWS {
+    let total_rows = rows.len() - 1;
+    if total_rows > MAX_IMPORT_ROWS {
+        let reason = format!("Import exceeds maximum of {MAX_IMPORT_ROWS} rows.");
         return Ok(ImportResult {
+            total_rows,
             imported: 0,
             updated: 0,
-            errors: vec![format!("Import exceeds maximum of {MAX_IMPORT_ROWS} rows.")],
+            failed: total_rows,
+            isolated: 0,
+            invoices_created: 0,
+            errors: vec![reason.clone()],
+            failures: vec![ImportRowFailure {
+                row: 1,
+                customer_code: String::new(),
+                full_name: String::new(),
+                service_username: String::new(),
+                reason,
+            }],
         });
     }
 
@@ -231,11 +377,17 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
         .into_iter()
         .map(|r| (r.name.to_lowercase(), r))
         .collect();
+    let settings = CompanySetting::current().await?;
 
     let mut imported = 0usize;
     let mut updated = 0usize;
+    let mut isolated = 0usize;
+    let mut invoices_created = 0usize;
     let mut errors = Vec::new();
+    let mut failures = Vec::new();
+    let mut seen_service_usernames: HashSet<String> = HashSet::new();
     let today = today_jakarta();
+    let lookahead = add_days(today, i64::from(settings.default_due_days.max(1)));
 
     for (idx, row) in rows.iter().skip(1).enumerate() {
         let line_no = idx + 2;
@@ -259,48 +411,191 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
             let v = get("installation_address");
             if v.is_empty() { get("alamat") } else { v }
         };
-        if full_name.is_empty() || raw_phone.is_empty() {
-            errors.push(format!("Row {line_no}: full_name and phone_whatsapp are required."));
+        let code_raw = {
+            let v = get("customer_code");
+            if v.is_empty() { get("kode_pelanggan") } else { v }
+        };
+        let pkg_code = get("package_code").to_uppercase();
+        let router_name = get("router_name").to_lowercase();
+        let svc_user = get("service_username");
+        let raw_expired = ["expired_day", "expired_date", "tanggal_expired", "masa_aktif"]
+            .into_iter()
+            .map(get)
+            .find(|v| !v.is_empty())
+            .unwrap_or_default();
+        let raw_billing_day = get("billing_day");
+        let raw_isolir_day = get("isolir_day");
+
+        // Validate all row fields up front so a failed row never leaves an orphan customer record...
+        let mut row_issues: Vec<String> = Vec::new();
+        if full_name.is_empty() {
+            row_issues.push("full_name is required".to_string());
+        }
+        let phone = normalize_whatsapp_phone(&raw_phone);
+        if raw_phone.is_empty() {
+            row_issues.push("phone_whatsapp is required".to_string());
+        } else if phone.len() < 8 {
+            row_issues.push(format!(
+                "phone_whatsapp '{raw_phone}' is invalid (minimum 8 digits)"
+            ));
+        }
+
+        let email = {
+            let e = get("email").to_lowercase();
+            if e.is_empty() {
+                None
+            } else if !e.contains('@') || !e.contains('.') {
+                row_issues.push(format!("email '{e}' is invalid"));
+                None
+            } else {
+                Some(e)
+            }
+        };
+
+        let has_service_fields = !pkg_code.is_empty()
+            || !router_name.is_empty()
+            || !svc_user.is_empty()
+            || !raw_expired.is_empty();
+
+        let mut validated_pkg: Option<&Package> = None;
+        let mut validated_router: Option<&MikrotikRouter> = None;
+        let mut expired_date: Option<Date> = None;
+        let mut parsed_billing_day: Option<i16> = None;
+        let mut parsed_isolir_day: Option<i16> = None;
+
+        if has_service_fields {
+            if pkg_code.is_empty() {
+                row_issues.push("package_code is required when importing service data".to_string());
+            } else if let Some(pkg) = packages_by_code.get(&pkg_code) {
+                validated_pkg = Some(pkg);
+            } else {
+                row_issues.push(format!("package '{pkg_code}' not found"));
+            }
+
+            if router_name.is_empty() {
+                row_issues.push("router_name is required when importing service data".to_string());
+            } else if let Some(router) = routers_by_name.get(&router_name) {
+                validated_router = Some(router);
+            } else {
+                row_issues.push(format!("router '{router_name}' not found"));
+            }
+
+            if svc_user.is_empty() {
+                row_issues
+                    .push("service_username is required when importing service data".to_string());
+            } else if !seen_service_usernames.insert(svc_user.to_lowercase()) {
+                row_issues.push(format!("duplicate service_username '{svc_user}' in file"));
+            }
+
+            if !raw_expired.is_empty() {
+                match parse_expired_date(&raw_expired) {
+                    Ok(date) => expired_date = Some(date),
+                    Err(err) => row_issues.push(format!("expired_day {err}")),
+                }
+            }
+
+            if !raw_billing_day.is_empty() {
+                match raw_billing_day.parse::<i16>() {
+                    Ok(d) if (1..=28).contains(&d) => parsed_billing_day = Some(d),
+                    _ => row_issues.push(format!(
+                        "billing_day '{raw_billing_day}' must be a number between 1 and 28"
+                    )),
+                }
+            }
+
+            if !raw_isolir_day.is_empty() {
+                match raw_isolir_day.parse::<i16>() {
+                    Ok(d) if (1..=31).contains(&d) => parsed_isolir_day = Some(d),
+                    _ => row_issues.push(format!(
+                        "isolir_day '{raw_isolir_day}' must be a number between 1 and 31"
+                    )),
+                }
+            }
+        }
+
+        let existing_sub = if has_service_fields && !svc_user.is_empty() {
+            Subscription::query()
+                .filter(Subscription::service_username.eq(&svc_user))
+                .first()
+                .await?
+        } else {
+            None
+        };
+
+        let existing_customer_by_code = if !code_raw.is_empty() {
+            Customer::query()
+                .filter(Customer::customer_code.eq(&code_raw))
+                .first()
+                .await?
+        } else {
+            None
+        };
+
+        // Prevent cross-customer collision if service_username already belongs to a different customer...
+        if let (Some(sub), Some(cust)) = (&existing_sub, &existing_customer_by_code)
+            && sub.customer_id != cust.id
+        {
+            row_issues.push(format!(
+                "service_username '{svc_user}' already belongs to another customer"
+            ));
+        }
+
+        if !row_issues.is_empty() {
+            push_row_failure(
+                &mut errors,
+                &mut failures,
+                line_no,
+                &code_raw,
+                &full_name,
+                &svc_user,
+                row_issues.join("; "),
+            );
             continue;
         }
 
-        let phone = normalize_whatsapp_phone(&raw_phone);
-        let phone = if phone.is_empty() { raw_phone } else { phone };
-        let email = {
-            let e = get("email").to_lowercase();
-            if e.is_empty() { None } else { Some(e) }
+        // Anti-duplicate re-import: when customer_code is omitted, match customer via existing service_username...
+        let matched_existing_customer = match existing_customer_by_code {
+            Some(c) => Some(c),
+            None => match &existing_sub {
+                Some(sub) => Customer::find(sub.customer_id).await?,
+                None => None,
+            },
         };
+
         let address = if address.is_empty() {
             "-".to_string()
         } else {
             address
         };
 
-        let code_raw = {
-            let v = get("customer_code");
-            if v.is_empty() { get("kode_pelanggan") } else { v }
-        };
-        let code = if code_raw.is_empty() {
-            generate_unique_customer_code().await?
-        } else {
-            code_raw
-        };
-
-        let customer = if let Some(mut existing) = Customer::query()
-            .filter(Customer::customer_code.eq(&code))
-            .first()
-            .await?
-        {
-            update!(existing {
+        let customer = if let Some(mut existing) = matched_existing_customer {
+            if let Err(err) = update!(existing {
                 full_name: full_name.as_str(),
                 phone_whatsapp: phone.as_str(),
                 email: email.clone(),
                 installation_address: address.as_str(),
             })
-            .await?;
+            .await
+            {
+                push_row_failure(
+                    &mut errors,
+                    &mut failures,
+                    line_no,
+                    &existing.customer_code,
+                    &full_name,
+                    &svc_user,
+                    format!("failed updating customer: {err}"),
+                );
+                continue;
+            }
             updated += 1;
             existing
         } else {
+            let code = if code_raw.is_empty() {
+                generate_unique_customer_code().await?
+            } else {
+                code_raw.clone()
+            };
             let portal_username = default_portal_username(&code);
             let user_id = if !User::query()
                 .filter(User::username.eq(&portal_username))
@@ -308,7 +603,7 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
                 .await?
             {
                 let random_pw = random_import_password(&code, line_no);
-                let u = create!(User {
+                match create!(User {
                     name: full_name.as_str(),
                     email: None::<String>,
                     username: Some(portal_username),
@@ -321,13 +616,27 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
                     password_changed_at: None::<Timestamp>,
                     last_login_at: None::<Timestamp>,
                 })
-                .await?;
-                Some(u.id)
+                .await
+                {
+                    Ok(u) => Some(u.id),
+                    Err(err) => {
+                        push_row_failure(
+                            &mut errors,
+                            &mut failures,
+                            line_no,
+                            &code,
+                            &full_name,
+                            &svc_user,
+                            format!("failed creating portal user: {err}"),
+                        );
+                        continue;
+                    }
+                }
             } else {
                 None
             };
 
-            let created = create!(Customer {
+            match create!(Customer {
                 user_id,
                 customer_code: code.clone(),
                 full_name: full_name.as_str(),
@@ -338,32 +647,37 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
                 latitude: None::<Decimal>,
                 longitude: None::<Decimal>,
             })
-            .await?;
-            imported += 1;
-            created
+            .await
+            {
+                Ok(created) => {
+                    imported += 1;
+                    created
+                }
+                Err(err) => {
+                    push_row_failure(
+                        &mut errors,
+                        &mut failures,
+                        line_no,
+                        &code,
+                        &full_name,
+                        &svc_user,
+                        format!("failed creating customer: {err}"),
+                    );
+                    continue;
+                }
+            }
         };
 
-        let pkg_code = get("package_code").to_uppercase();
-        let router_name = get("router_name").to_lowercase();
-        let svc_user = get("service_username");
-        if !pkg_code.is_empty() && !router_name.is_empty() && !svc_user.is_empty() {
-            let Some(pkg) = packages_by_code.get(&pkg_code) else {
-                errors.push(format!("Row {line_no}: package '{pkg_code}' not found."));
-                continue;
-            };
-            let Some(router) = routers_by_name.get(&router_name) else {
-                errors.push(format!("Row {line_no}: router '{router_name}' not found."));
-                continue;
-            };
+        if let (Some(pkg), Some(router)) = (validated_pkg, validated_router) {
+            let default_billing_day = expired_date
+                .map(|d| i16::from(d.day()).clamp(1, 28))
+                .unwrap_or_else(|| i16::from(today.day()).clamp(1, 28));
+            let default_isolir_day = expired_date
+                .map(|d| i16::from(d.day()).clamp(1, 31))
+                .unwrap_or(default_billing_day);
 
-            let billing_day = get("billing_day")
-                .parse::<i16>()
-                .unwrap_or(i16::from(today.day()))
-                .clamp(1, 28);
-            let isolir_day = get("isolir_day")
-                .parse::<i16>()
-                .unwrap_or(billing_day)
-                .clamp(1, 28);
+            let billing_day = parsed_billing_day.unwrap_or(default_billing_day);
+            let isolir_day = parsed_isolir_day.unwrap_or(default_isolir_day);
             let auto_isolate = !matches!(
                 get("auto_isolate").to_lowercase().as_str(),
                 "0" | "false" | "no"
@@ -377,43 +691,171 @@ pub async fn import_customers(ext: &str, bytes: &[u8]) -> laravel::Result<Import
                 }
             };
 
-            if !Subscription::query()
-                .filter(Subscription::service_username.eq(&svc_user))
-                .exists()
-                .await?
-            {
-                let _ = create!(Subscription {
+            let is_expired = expired_date.is_some_and(|d| d < today);
+            let should_isolate = is_expired && auto_isolate;
+            let now = laravel::now().timestamp();
+
+            let target_sub = if let Some(mut sub) = existing_sub {
+                if let Some(exp) = expired_date {
+                    let update_res = if should_isolate {
+                        update!(sub {
+                            billing_day,
+                            isolir_day: Some(isolir_day),
+                            auto_isolate,
+                            next_billing_date: exp,
+                            status: SubscriptionStatus::Isolated,
+                            isolated_at: Some(sub.isolated_at.unwrap_or(now)),
+                            mikrotik_sync_status: "pending",
+                            mikrotik_pending_action: Some("isolate".to_string()),
+                        })
+                        .await
+                    } else if sub.status == SubscriptionStatus::Isolated && exp >= today {
+                        update!(sub {
+                            billing_day,
+                            isolir_day: Some(isolir_day),
+                            auto_isolate,
+                            next_billing_date: exp,
+                            status: SubscriptionStatus::Active,
+                            isolated_at: None::<Timestamp>,
+                            mikrotik_sync_status: "pending",
+                            mikrotik_pending_action: Some("restore".to_string()),
+                        })
+                        .await
+                    } else {
+                        update!(sub {
+                            billing_day,
+                            isolir_day: Some(isolir_day),
+                            auto_isolate,
+                            next_billing_date: exp,
+                        })
+                        .await
+                    };
+
+                    if let Err(err) = update_res {
+                        push_row_failure(
+                            &mut errors,
+                            &mut failures,
+                            line_no,
+                            &customer.customer_code,
+                            &full_name,
+                            &svc_user,
+                            format!("failed updating subscription: {err}"),
+                        );
+                        continue;
+                    }
+                    if should_isolate {
+                        isolated += 1;
+                    }
+                    Some(sub)
+                } else {
+                    None
+                }
+            } else {
+                let status = if should_isolate {
+                    SubscriptionStatus::Isolated
+                } else {
+                    SubscriptionStatus::Active
+                };
+                let pending_action = if should_isolate {
+                    "isolate"
+                } else {
+                    "sync_secret"
+                };
+
+                match create!(Subscription {
                     customer_id: customer.id,
                     package_id: pkg.id,
                     mikrotik_router_id: router.id,
-                    service_username: svc_user,
+                    service_username: svc_user.clone(),
                     service_password_encrypted: svc_pass.as_str(),
                     static_ip_address: None::<String>,
                     isolir_profile_name: None::<String>,
                     billing_day,
                     isolir_day: Some(isolir_day),
                     auto_isolate,
-                    next_billing_date: today,
-                    status: SubscriptionStatus::Active,
-                    activated_at: Some(laravel::now()),
-                    isolated_at: None::<Timestamp>,
+                    next_billing_date: expired_date.unwrap_or(today),
+                    status,
+                    activated_at: Some(now),
+                    isolated_at: should_isolate.then_some(now),
                     mikrotik_sync_status: "pending",
-                    mikrotik_pending_action: Some("sync_secret".to_string()),
+                    mikrotik_pending_action: Some(pending_action.to_string()),
                     mikrotik_pending_notify: false,
                     mikrotik_pending_invoice_id: None::<i64>,
                     mikrotik_sync_attempts: 0,
                     mikrotik_last_sync_error: None::<String>,
                     mikrotik_last_synced_at: None::<Timestamp>,
                 })
-                .await;
+                .await
+                {
+                    Ok(created_sub) => {
+                        if should_isolate {
+                            isolated += 1;
+                        }
+                        Some(created_sub)
+                    }
+                    Err(err) => {
+                        push_row_failure(
+                            &mut errors,
+                            &mut failures,
+                            line_no,
+                            &customer.customer_code,
+                            &full_name,
+                            &svc_user,
+                            format!("failed creating subscription: {err}"),
+                        );
+                        continue;
+                    }
+                }
+            };
+
+            if let (Some(sub), Some(exp)) = (target_sub, expired_date)
+                && exp <= lookahead
+            {
+                let has_open_invoice = Invoice::query()
+                    .filter(
+                        Invoice::subscription_id.eq(sub.id)
+                            & (Invoice::status.eq(InvoiceStatus::Unpaid)
+                                | Invoice::status.eq(InvoiceStatus::Overdue)),
+                    )
+                    .exists()
+                    .await?;
+
+                if !has_open_invoice {
+                    let initial_status = if exp < today {
+                        InvoiceStatus::Overdue
+                    } else {
+                        InvoiceStatus::Unpaid
+                    };
+                    match issue_invoice_with_options(&sub, Some(exp), Some(initial_status)).await {
+                        Ok(Some(_)) => invoices_created += 1,
+                        Ok(None) => {}
+                        Err(err) => {
+                            push_row_failure(
+                                &mut errors,
+                                &mut failures,
+                                line_no,
+                                &customer.customer_code,
+                                &full_name,
+                                &svc_user,
+                                format!("subscription saved, but failed issuing invoice: {err}"),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
 
+    let failed = failures.len();
     Ok(ImportResult {
+        total_rows,
         imported,
         updated,
+        failed,
+        isolated,
+        invoices_created,
         errors,
+        failures,
     })
 }
 
@@ -590,6 +1032,10 @@ fn parse_xlsx_rows(bytes: &[u8]) -> laravel::Result<Vec<Vec<String>>> {
                 }
                 Data::Int(i) => i.to_string(),
                 Data::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                Data::DateTime(dt) => excel_serial_to_date(dt.as_f64())
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| dt.to_string()),
+                Data::DateTimeIso(s) => s.clone(),
                 other => other.to_string(),
             })
             .collect();
