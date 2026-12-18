@@ -1,4 +1,6 @@
+use laravel::cookie::EncryptCookies;
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::middleware::PreventRequestForgery;
 use laravel::{Application, inertia, model};
 
 use crate::config::hosts::TrustedHosts;
@@ -33,6 +35,17 @@ pub fn configure() -> ApplicationBuilder {
             if let Some(hosts) = config.section::<TrustedHosts>().resolve(&config.app.url) {
                 middleware.trust_hosts(hosts);
             }
+            middleware.replace(
+                PreventRequestForgery::new().except(["admin/phpmyadmin", "admin/phpmyadmin/*"]),
+            );
+            middleware.replace(EncryptCookies::except([
+                "phpMyAdmin",
+                "pma_lang",
+                "pma_collation_connection",
+                "pmaUser-1",
+                "pmaPass-1",
+                "pmaAuth-1",
+            ]));
             middleware.web(|web| {
                 web.append(security_headers)
                     .append(inertia::middleware(HandleInertiaRequests));

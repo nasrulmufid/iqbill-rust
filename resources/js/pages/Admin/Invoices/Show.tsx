@@ -1,4 +1,6 @@
-import { Link, router, usePage } from '@inertiajs/react';
+import { Link, router, useForm, usePage } from '@inertiajs/react';
+import { type FormEvent, useState } from 'react';
+import Modal from '../../../components/Modal';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout, { notifyCopy } from '../../../layouts/AppLayout';
 import type { SharedProps } from '../../../types';
@@ -58,7 +60,15 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
     const isPayable = invoice.status !== 'paid' && invoice.status !== 'cancelled';
     const canMarkPaid = (auth.user?.role === 'super_admin' || auth.user?.role === 'finance') && isPayable;
     const hasPendingSumopod = isPayable && payments.some((p) => p.gateway === 'sumopod_qris' && p.status === 'pending');
+    const paidCashPayment =
+        invoice.status === 'paid'
+            ? [...payments].reverse().find((p) => p.gateway === 'manual_cash' && p.status === 'paid')
+            : undefined;
+    const canVoidCash = auth.user?.role === 'super_admin' && Boolean(paidCashPayment);
     const latestAttempt = payments.length > 0 ? payments[payments.length - 1] : null;
+
+    const [voidModalOpen, setVoidModalOpen] = useState(false);
+    const voidForm = useForm({ reason: '' });
 
     const handleManualPayment = () => {
         if (
@@ -82,6 +92,17 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
         ) {
             router.post(`/admin/invoices/${invoice.id}/reset-payment`);
         }
+    };
+
+    const handleVoidCashSubmit = (e: FormEvent) => {
+        e.preventDefault();
+        voidForm.post(`/admin/invoices/${invoice.id}/void-cash-payment`, {
+            preserveScroll: true,
+            onSuccess: () => {
+                setVoidModalOpen(false);
+                voidForm.reset();
+            },
+        });
     };
 
     return (
@@ -124,6 +145,15 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                                 Reset QRIS Link
                             </button>
                         </>
+                    )}
+                    {canVoidCash && (
+                        <button
+                            type="button"
+                            onClick={() => setVoidModalOpen(true)}
+                            className="rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3.5 py-2 text-xs font-semibold text-rose-700 cursor-pointer"
+                        >
+                            Void Cash Payment
+                        </button>
                     )}
                     {canMarkPaid && (
                         <button
@@ -261,6 +291,75 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                     </table>
                 </div>
             </div>
+
+            <Modal
+                open={voidModalOpen}
+                onClose={() => setVoidModalOpen(false)}
+                title="Void Manual Cash Payment"
+                subtitle={`Rollback ${paidCashPayment?.payment_code ?? ''} on ${invoice.invoice_number}`}
+                maxWidth="lg"
+                headerTone="shaded"
+            >
+                <form onSubmit={handleVoidCashSubmit} className="space-y-4">
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/80 p-3.5 text-xs text-rose-900 space-y-1">
+                        <p className="font-semibold">What this action will rollback:</p>
+                        <ul className="list-disc pl-4 space-y-0.5">
+                            <li>
+                                Cash payment{' '}
+                                <span className="font-mono font-semibold">{paidCashPayment?.payment_code}</span> will be
+                                marked <span className="font-semibold">CANCELLED</span> and removed from Finance revenue
+                                totals.
+                            </li>
+                            <li>
+                                Invoice <span className="font-mono font-semibold">{invoice.invoice_number}</span> will
+                                revert to <span className="font-semibold">UNPAID / OVERDUE</span>.
+                            </li>
+                            <li>
+                                Subscription active period (
+                                <span className="font-mono">{subscription.next_billing_date}</span>) and isolation state
+                                will be rolled back to their pre-payment state.
+                            </li>
+                        </ul>
+                    </div>
+
+                    <div>
+                        <label htmlFor="void-cash-reason" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Reason for voiding <span className="text-rose-600">*</span>
+                        </label>
+                        <textarea
+                            id="void-cash-reason"
+                            rows={3}
+                            required
+                            minLength={3}
+                            maxLength={255}
+                            value={voidForm.data.reason}
+                            onChange={(e) => voidForm.setData('reason', e.target.value)}
+                            placeholder="Example: Wrong customer selected during Receive Cash (should be Customer A)"
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
+                        />
+                        {voidForm.errors.reason && (
+                            <p className="mt-1 text-xs text-rose-600">{voidForm.errors.reason}</p>
+                        )}
+                    </div>
+
+                    <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                        <button
+                            type="button"
+                            onClick={() => setVoidModalOpen(false)}
+                            className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-700 cursor-pointer"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            disabled={voidForm.processing}
+                            className="rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white shadow-sm cursor-pointer"
+                        >
+                            {voidForm.processing ? 'Voiding...' : 'Confirm Void Cash Payment'}
+                        </button>
+                    </div>
+                </form>
+            </Modal>
         </AppLayout>
     );
 }

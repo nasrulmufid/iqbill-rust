@@ -66,6 +66,10 @@ x-app-env: &app-env
     AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
     AUTO_SEED: ${AUTO_SEED:-true}
 
+    PHPMYADMIN_ENABLED: ${PHPMYADMIN_ENABLED:-true}
+    PHPMYADMIN_INTERNAL_URL: ${PHPMYADMIN_INTERNAL_URL:-http://phpmyadmin:80}
+    PHPMYADMIN_TOKEN_TTL_MINUTES: ${PHPMYADMIN_TOKEN_TTL_MINUTES:-30}
+
 services:
     mysql:
         image: ${MYSQL_IMAGE:-mysql:8.4}
@@ -90,6 +94,24 @@ services:
             timeout: 5s
             retries: 10
             start_period: 25s
+        networks:
+            - app_net
+
+    phpmyadmin:
+        image: ${PHPMYADMIN_IMAGE:-phpmyadmin:5-apache}
+        container_name: ${COMPOSE_PROJECT_NAME:-iqbill}_phpmyadmin
+        restart: unless-stopped
+        environment:
+            PMA_HOST: mysql
+            PMA_PORT: 3306
+            PMA_USER: ${DB_USERNAME:-iqbill}
+            PMA_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env before starting Docker Compose}
+            PMA_ABSOLUTE_URI: ${PHPMYADMIN_ABSOLUTE_URI:-${APP_URL:-http://localhost:8080}/admin/phpmyadmin/}
+            UPLOAD_LIMIT: ${PHPMYADMIN_UPLOAD_LIMIT:-64M}
+            TZ: ${TZ:-Asia/Jakarta}
+        depends_on:
+            mysql:
+                condition: service_healthy
         networks:
             - app_net
 

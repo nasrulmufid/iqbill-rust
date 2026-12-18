@@ -67,6 +67,7 @@ const ADMIN_SECTIONS: NavSection[] = [
             { label: 'Settings', href: '/admin/settings/payment', icon: 'cog', roles: ['super_admin'] },
             { label: 'Users', href: '/admin/users', icon: 'shield', roles: ['super_admin'] },
             { label: 'Backup & Restore', href: '/admin/system-backups', icon: 'database', roles: ['super_admin'] },
+            { label: 'Database (phpMyAdmin)', href: '/admin/database', icon: 'server', roles: ['super_admin'] },
         ],
     },
 ];

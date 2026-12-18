@@ -348,3 +348,140 @@ async fn scheduled_billing_logic_and_queued_jobs(app: Application) -> laravel::R
 
     Ok(())
 }
+
+#[laravel::test]
+async fn super_admin_phpmyadmin_token_gate_and_reverse_proxy(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = User::factory().super_admin().create().await?;
+    let finance = User::factory().finance().create().await?;
+
+    // 1. Non-SuperAdmin is forbidden from /admin/database and /admin/phpmyadmin/
+    app.get("/admin/database")
+        .acting_as(&finance)
+        .await
+        .assert_forbidden();
+    app.post("/admin/database/session")
+        .acting_as(&finance)
+        .await
+        .assert_forbidden();
+    app.get("/admin/phpmyadmin/")
+        .acting_as(&finance)
+        .await
+        .assert_forbidden();
+
+    // 2. SuperAdmin without active token is redirected to /admin/database on GET and gets 403 on POST
+    app.get("/admin/database")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Database/Index")
+        .equals("pma.has_active_session", false);
+
+    app.get("/admin/phpmyadmin/")
+        .acting_as(&admin)
+        .await
+        .assert_redirect_to("/admin/database");
+
+    app.post("/admin/phpmyadmin/index.php")
+        .acting_as(&admin)
+        .body("route=/sql")
+        .await
+        .assert_forbidden();
+
+    // 3. SuperAdmin activates token -> session carries encrypted token -> proxy forwards to internal phpmyadmin
+    let activated = app
+        .post("/admin/database/session")
+        .acting_as(&admin)
+        .await;
+    activated.assert_redirect();
+
+    let http = client::fake().with(
+        "phpmyadmin/*",
+        |req: &laravel::http::client::Request| {
+            if req.url().contains("redirect-test") {
+                return client::response()
+                    .status(302)
+                    .header("location", "http://phpmyadmin/index.php?route=/database/structure");
+            }
+            if req.method() == laravel::http::Method::POST {
+                return client::response()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .json(json!({ "ok": true, "query": String::from_utf8_lossy(req.body()) }));
+            }
+            client::response()
+                .status(200)
+                .header("content-type", "text/html; charset=utf-8")
+                .header("set-cookie", "phpMyAdmin=pma_sess_123; path=/; HttpOnly")
+                .body("<html><title>phpMyAdmin</title></html>")
+        },
+    );
+
+    let pma_get = app
+        .get("/admin/phpmyadmin/")
+        .acting_as(&admin)
+        .with_cookies_from(&activated)
+        .await;
+    pma_get.assert_ok();
+    assert!(pma_get.text().contains("phpMyAdmin"));
+
+    // Upstream Set-Cookie path is scoped to /admin/phpmyadmin
+    let set_cookie = pma_get.header("set-cookie").unwrap_or("");
+    assert!(
+        set_cookie.contains("Path=/admin/phpmyadmin"),
+        "expected rewritten Set-Cookie path, got: {set_cookie}"
+    );
+
+    // IQ Bill's own session cookie must NEVER be forwarded to phpMyAdmin container
+    http.assert_sent(|req| {
+        req.url() == "http://phpmyadmin/"
+            && req.has_header("x-forwarded-prefix", "/admin/phpmyadmin")
+            && req
+                .header("cookie")
+                .is_none_or(|c| !c.contains("iqbill_session"))
+    });
+
+    // Redirects from upstream are rewritten under /admin/phpmyadmin/
+    app.get("/admin/phpmyadmin/redirect-test")
+        .acting_as(&admin)
+        .with_cookies_from(&activated)
+        .await
+        .assert_redirect_to("/admin/phpmyadmin/index.php?route=/database/structure");
+
+    // POST to phpMyAdmin bypasses Laravel CSRF (phpMyAdmin enforces its own CSRF) while keeping SuperAdmin token gate
+    app.post("/admin/phpmyadmin/index.php?route=/sql")
+        .acting_as(&admin)
+        .with_cookies_from(&activated)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("sql_query=SELECT+1")
+        .await
+        .assert_ok()
+        .assert_json_path("ok", true);
+
+    // 4. Revoking token immediately blocks phpMyAdmin access again
+    let revoked = app
+        .delete("/admin/database/session")
+        .acting_as(&admin)
+        .with_cookies_from(&activated)
+        .await;
+    revoked.assert_redirect();
+
+    app.get("/admin/phpmyadmin/")
+        .acting_as(&admin)
+        .with_cookies_from(&revoked)
+        .await
+        .assert_redirect_to("/admin/database");
+
+    let audit_count = AuditLog::query()
+        .filter(
+            AuditLog::action.eq("database.phpmyadmin_session_started")
+                | AuditLog::action.eq("database.phpmyadmin_session_revoked"),
+        )
+        .count()
+        .await?;
+    assert_eq!(audit_count, 2);
+
+    Ok(())
+}

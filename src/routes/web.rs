@@ -314,6 +314,19 @@ pub fn routes(route: &mut Router) {
                         "/system-backups/{system_backup}",
                         admin::system_backups::destroy,
                     );
+
+                    // Database Management (Private phpMyAdmin Proxy with SuperAdmin Token)
+                    route.get("/database", admin::database_console::index);
+                    route.post("/database/session", admin::database_console::store);
+                    route.delete("/database/session", admin::database_console::destroy);
+                    route.any("/phpmyadmin", admin::phpmyadmin_proxy::handle_root);
+                    route.any("/phpmyadmin/{*path}", admin::phpmyadmin_proxy::handle_path);
+
+                    // Void Manual Cash Payment (SuperAdmin Only)
+                    route.post(
+                        "/invoices/{invoice}/void-cash-payment",
+                        admin::invoice_cash_voids::store,
+                    );
                 });
         });
 

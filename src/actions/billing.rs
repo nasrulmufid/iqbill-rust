@@ -14,6 +14,7 @@ use crate::models::{
 pub const AUDIT_ACTIVE_PERIOD: &str = "subscription.manual_active_period_updated";
 pub const AUDIT_BULK_ACTIVE_PERIOD: &str = "subscription.bulk_active_period_updated";
 pub const AUDIT_MANUAL_CASH: &str = "invoice.manual_cash";
+pub const AUDIT_VOID_MANUAL_CASH: &str = "invoice.void_manual_cash";
 
 pub fn today_jakarta() -> Date {
     laravel::now()
@@ -370,6 +371,8 @@ async fn receive_cash_internal(
     })
     .await?;
 
+    let old_sub_status = sub.status;
+    let old_sub_next_billing_date = sub.next_billing_date;
     let needs_restore = matches!(
         sub.status,
         SubscriptionStatus::Isolated | SubscriptionStatus::PendingInstallation
@@ -406,8 +409,17 @@ async fn receive_cash_internal(
         action: AUDIT_MANUAL_CASH,
         auditable_type: "Invoice",
         auditable_id: invoice.id,
-        old_values: Some(json!({ "status": old_status })),
-        new_values: Some(json!({ "status": InvoiceStatus::Paid, "payment_code": payment_code })),
+        old_values: Some(json!({
+            "status": old_status,
+            "subscription_status": old_sub_status,
+            "subscription_next_billing_date": old_sub_next_billing_date.to_string(),
+        })),
+        new_values: Some(json!({
+            "status": InvoiceStatus::Paid,
+            "payment_code": payment_code,
+            "subscription_status": sub.status,
+            "subscription_next_billing_date": sub.next_billing_date.to_string(),
+        })),
         ip_address: ip_address.map(str::to_string),
         created_at: Some(now),
     })
@@ -433,6 +445,170 @@ async fn receive_cash_internal(
     }
 
     Ok((invoice, payment))
+}
+
+pub struct VoidCashResult {
+    pub invoice: Invoice,
+    pub payment: Payment,
+    pub subscription: Subscription,
+    pub old_next_billing_date: Date,
+    pub new_next_billing_date: Date,
+    pub re_isolated: bool,
+}
+
+pub async fn void_cash_payment(
+    invoice: &Invoice,
+    reason: &str,
+    actor: Option<&User>,
+    ip_address: Option<&str>,
+) -> laravel::Result<VoidCashResult> {
+    let clean_reason = reason.trim();
+    if clean_reason.is_empty() {
+        invalid!(reason => "Reason is required to void a cash payment.");
+    }
+
+    let mut invoice = Invoice::find_or_fail(invoice.id).await?;
+    if invoice.status != InvoiceStatus::Paid {
+        return Err(laravel::abort_with(
+            422,
+            "Only paid invoices can have their cash payment voided.",
+        ));
+    }
+
+    let mut paid_payment = Payment::query()
+        .filter(Payment::invoice_id.eq(invoice.id) & Payment::status.eq(PaymentStatus::Paid))
+        .order_by(Payment::id.desc())
+        .first()
+        .await?
+        .ok_or_else(|| laravel::abort_with(422, "No paid payment record found for this invoice."))?;
+
+    if paid_payment.gateway != "manual_cash" {
+        return Err(laravel::abort_with(
+            422,
+            "Only manual cash payments can be voided. Online gateway payments cannot be voided here.",
+        ));
+    }
+
+    let now = laravel::now().timestamp();
+    let today = today_jakarta();
+    let restored_invoice_status = if today > invoice.due_date {
+        InvoiceStatus::Overdue
+    } else {
+        InvoiceStatus::Unpaid
+    };
+
+    update!(paid_payment {
+        status: PaymentStatus::Cancelled,
+        paid_at: None::<Timestamp>,
+        settled_at: None::<Timestamp>,
+    })
+    .await?;
+
+    update!(invoice {
+        status: restored_invoice_status,
+        paid_at: None::<Timestamp>,
+    })
+    .await?;
+
+    let mut sub = Subscription::find_or_fail(invoice.subscription_id).await?;
+    let old_sub_status = sub.status;
+    let old_next_billing_date = sub.next_billing_date;
+
+    let has_newer_paid_invoice = Invoice::query()
+        .filter(
+            Invoice::subscription_id.eq(sub.id)
+                & Invoice::status.eq(InvoiceStatus::Paid)
+                & Invoice::billing_period_start.gt(invoice.billing_period_start),
+        )
+        .exists()
+        .await?;
+
+    let cash_audit = AuditLog::query()
+        .filter(AuditLog::action.eq(AUDIT_MANUAL_CASH) & AuditLog::auditable_id.eq(invoice.id))
+        .order_by(AuditLog::id.desc())
+        .first()
+        .await?;
+
+    let prior_next_billing = cash_audit
+        .as_ref()
+        .and_then(|log| log.old_values.as_ref())
+        .and_then(|v| v["subscription_next_billing_date"].as_str())
+        .and_then(|s| s.parse::<Date>().ok());
+    let prior_sub_status = cash_audit
+        .as_ref()
+        .and_then(|log| log.old_values.as_ref())
+        .and_then(|v| v["subscription_status"].as_str())
+        .map(str::to_string);
+
+    let expected_extended_date = add_days(invoice.billing_period_end, 1);
+    let reverted_next_billing = if has_newer_paid_invoice {
+        sub.next_billing_date
+    } else if let Some(prior_date) = prior_next_billing {
+        prior_date
+    } else if sub.next_billing_date == expected_extended_date {
+        invoice.billing_period_start
+    } else {
+        sub.next_billing_date
+    };
+
+    let should_re_isolate = !has_newer_paid_invoice
+        && (prior_sub_status.as_deref() == Some("isolated")
+            || (prior_sub_status.is_none()
+                && sub.status == SubscriptionStatus::Active
+                && sub.auto_isolate
+                && reverted_next_billing < today
+                && invoice.due_date < today));
+
+    if should_re_isolate {
+        update!(sub {
+            next_billing_date: reverted_next_billing,
+            status: SubscriptionStatus::Isolated,
+            isolated_at: Some(now),
+            mikrotik_sync_status: "pending",
+            mikrotik_pending_action: Some("isolate".to_string()),
+            mikrotik_pending_invoice_id: Some(invoice.id),
+            mikrotik_pending_notify: false,
+        })
+        .await?;
+    } else if reverted_next_billing != sub.next_billing_date {
+        update!(sub {
+            next_billing_date: reverted_next_billing,
+        })
+        .await?;
+    }
+
+    create!(AuditLog {
+        user_id: actor.map(|u| u.id),
+        action: AUDIT_VOID_MANUAL_CASH,
+        auditable_type: "Invoice",
+        auditable_id: invoice.id,
+        old_values: Some(json!({
+            "invoice_status": InvoiceStatus::Paid,
+            "payment_code": paid_payment.payment_code,
+            "subscription_status": old_sub_status,
+            "subscription_next_billing_date": old_next_billing_date.to_string(),
+        })),
+        new_values: Some(json!({
+            "invoice_status": invoice.status,
+            "payment_status": PaymentStatus::Cancelled,
+            "subscription_status": sub.status,
+            "subscription_next_billing_date": sub.next_billing_date.to_string(),
+            "re_isolated": should_re_isolate,
+            "reason": clean_reason,
+        })),
+        ip_address: ip_address.map(str::to_string),
+        created_at: Some(now),
+    })
+    .await?;
+
+    Ok(VoidCashResult {
+        invoice,
+        payment: paid_payment,
+        subscription: sub,
+        old_next_billing_date,
+        new_next_billing_date: reverted_next_billing,
+        re_isolated: should_re_isolate,
+    })
 }
 
 pub struct ActivePeriodResult {

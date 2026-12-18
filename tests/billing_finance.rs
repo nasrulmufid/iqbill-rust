@@ -263,3 +263,135 @@ async fn receive_cash_and_manual_payment_send_whatsapp_and_telegram_notification
 
     Ok(())
 }
+
+#[laravel::test]
+async fn super_admin_can_void_manual_cash_payment_and_rejects_online_qris_void(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = User::factory().super_admin().create().await?;
+    let finance = User::factory().finance().create().await?;
+    let customer = Customer::factory().create().await?;
+    let package = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+
+    // 1. Isolated subscription receives mistaken cash payment
+    let initial_date = Date::constant(2026, 12, 1);
+    let sub = create!(Subscription::factory() {
+        customer: &customer,
+        package: &package,
+        router: &router,
+        status: SubscriptionStatus::Isolated,
+        next_billing_date: initial_date,
+        isolated_at: Some(laravel::now()),
+    })
+    .await?;
+
+    app.post(format!("/admin/subscriptions/{}/receive-cash", sub.id))
+        .acting_as(&finance)
+        .await
+        .assert_redirect();
+
+    let paid_inv = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub.id))
+        .first()
+        .await?
+        .expect("cash invoice");
+    assert_eq!(paid_inv.status, InvoiceStatus::Paid);
+
+    let sub_after_cash = Subscription::find_or_fail(sub.id).await?;
+    assert_eq!(sub_after_cash.status, SubscriptionStatus::Active);
+    assert!(sub_after_cash.next_billing_date > initial_date);
+
+    // Finance cannot void cash payment (SuperAdmin only)
+    app.post(format!("/admin/invoices/{}/void-cash-payment", paid_inv.id))
+        .acting_as(&finance)
+        .json(json!({ "reason": "Salah pilih customer" }))
+        .await
+        .assert_forbidden();
+
+    // SuperAdmin voids cash payment -> rolls back payment, invoice, and subscription
+    app.post(format!("/admin/invoices/{}/void-cash-payment", paid_inv.id))
+        .acting_as(&admin)
+        .json(json!({ "reason": "Salah pilih customer, harusnya Customer A" }))
+        .await
+        .assert_redirect();
+
+    let voided_inv = Invoice::find_or_fail(paid_inv.id).await?;
+    assert!(matches!(
+        voided_inv.status,
+        InvoiceStatus::Unpaid | InvoiceStatus::Overdue
+    ));
+    assert!(voided_inv.paid_at.is_none());
+
+    let voided_pay = Payment::query()
+        .filter(Payment::invoice_id.eq(paid_inv.id))
+        .first()
+        .await?
+        .expect("payment");
+    assert_eq!(voided_pay.status, PaymentStatus::Cancelled);
+    assert!(voided_pay.paid_at.is_none());
+
+    let reverted_sub = Subscription::find_or_fail(sub.id).await?;
+    assert_eq!(reverted_sub.next_billing_date, initial_date);
+    assert_eq!(reverted_sub.status, SubscriptionStatus::Isolated);
+    assert_eq!(reverted_sub.mikrotik_pending_action.as_deref(), Some("isolate"));
+
+    let void_audit = AuditLog::query()
+        .filter(
+            AuditLog::action.eq(billing::AUDIT_VOID_MANUAL_CASH)
+                & AuditLog::auditable_id.eq(paid_inv.id),
+        )
+        .exists()
+        .await?;
+    assert!(void_audit);
+
+    // 2. Paid invoice via Sumopod QRIS CANNOT be voided
+    let sub_online = create!(Subscription::factory() {
+        customer: &customer,
+        package: &package,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        next_billing_date: Date::constant(2026, 12, 20),
+    })
+    .await?;
+    let mut inv_online = billing::issue_invoice_for_subscription(&sub_online)
+        .await?
+        .expect("online invoice");
+    let now = laravel::now().timestamp();
+    laravel::model::update!(inv_online {
+        status: InvoiceStatus::Paid,
+        paid_at: Some(now),
+    })
+    .await?;
+    let qris_pay = create!(Payment {
+        invoice_id: inv_online.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", inv_online.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("sp_paid_no_void_1".to_string()),
+        amount: inv_online.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: inv_online.total_amount.clone(),
+        status: PaymentStatus::Paid,
+        paid_at: Some(now),
+        settled_at: Some(now),
+    })
+    .await?;
+
+    app.post(format!("/admin/invoices/{}/void-cash-payment", inv_online.id))
+        .acting_as(&admin)
+        .json(json!({ "reason": "Try voiding online QRIS" }))
+        .await
+        .assert_status(422);
+
+    assert_eq!(
+        Invoice::find_or_fail(inv_online.id).await?.status,
+        InvoiceStatus::Paid
+    );
+    assert_eq!(
+        Payment::find_or_fail(qris_pay.id).await?.status,
+        PaymentStatus::Paid
+    );
+
+    Ok(())
+}
