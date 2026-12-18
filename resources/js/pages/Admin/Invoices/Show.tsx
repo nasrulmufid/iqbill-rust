@@ -24,6 +24,7 @@ type PaymentRow = {
     id: number;
     attempt_number: number;
     payment_code: string;
+    external_reference: string | null;
     gateway: string;
     amount: string;
     gateway_fee: string;
@@ -73,6 +74,16 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
         router.post(`/admin/invoices/${invoice.id}/sync-payment`);
     };
 
+    const handleResetPayment = () => {
+        if (
+            window.confirm(
+                `Mark the pending Sumopod QRIS session as CANCELLED so Smart Pay Link generates a fresh QR code for ${invoice.invoice_number}?`,
+            )
+        ) {
+            router.post(`/admin/invoices/${invoice.id}/reset-payment`);
+        }
+    };
+
     return (
         <AppLayout
             title={invoice.invoice_number}
@@ -97,13 +108,22 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                         Copy Smart Pay Link
                     </button>
                     {hasPendingSumopod && (
-                        <button
-                            type="button"
-                            onClick={handleSyncPayment}
-                            className="rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-800 cursor-pointer"
-                        >
-                            Sync Sumopod Status
-                        </button>
+                        <>
+                            <button
+                                type="button"
+                                onClick={handleSyncPayment}
+                                className="rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-800 cursor-pointer"
+                            >
+                                Sync Sumopod Status
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleResetPayment}
+                                className="rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-xs font-semibold text-rose-700 cursor-pointer"
+                            >
+                                Reset QRIS Link
+                            </button>
+                        </>
                     )}
                     {canMarkPaid && (
                         <button
@@ -203,7 +223,7 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                         <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
                                 <th className="px-4 py-3">#</th>
-                                <th className="px-4 py-3">Payment Code</th>
+                                <th className="px-4 py-3">Payment Code / Ref</th>
                                 <th className="px-4 py-3">Channel</th>
                                 <th className="px-4 py-3">Amount</th>
                                 <th className="px-4 py-3">Status</th>
@@ -214,8 +234,11 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                             {payments.map((p) => (
                                 <tr key={p.id}>
                                     <td className="px-4 py-3 text-xs text-slate-500">{p.attempt_number}</td>
-                                    <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900">
-                                        {p.payment_code}
+                                    <td className="px-4 py-3 font-mono text-xs">
+                                        <p className="font-semibold text-slate-900">{p.payment_code}</p>
+                                        {p.external_reference && (
+                                            <p className="text-[11px] text-slate-400">{p.external_reference}</p>
+                                        )}
                                     </td>
                                     <td className="px-4 py-3 text-xs text-slate-600">{p.gateway}</td>
                                     <td className="px-4 py-3 font-medium">

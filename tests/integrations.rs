@@ -1150,3 +1150,152 @@ async fn admin_invoice_sync_payment_updates_cancelled_attempt_and_shows_qris_sta
 
     Ok(())
 }
+
+#[laravel::test]
+async fn sumopod_list_fallback_and_admin_reset_qris_link_behaviour(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        sumopod_environment: "sandbox",
+        sumopod_sandbox_base_url: Some("https://sandbox.sumopod.test/v1/payments".to_string()),
+        sumopod_api_key_encrypted: Some("sk_test_fallback_reset"),
+    })
+    .await?;
+
+    let admin = User::factory().super_admin().create().await?;
+    let customer = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+
+    // Case 1: GET /payments/{id} returns 404, fallback GET /payments?order_id=... returns status="cancel"
+    let sub1 = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+    })
+    .await?;
+    let mut inv1 = billing::issue_invoice_for_subscription(&sub1)
+        .await?
+        .expect("inv1");
+    update!(inv1 {
+        payment_attempt_count: 1,
+    })
+    .await?;
+    let pay1 = create!(Payment {
+        invoice_id: inv1.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", inv1.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("IDSMP-list-fallback-1".to_string()),
+        amount: inv1.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: inv1.total_amount.clone(),
+        status: PaymentStatus::Pending,
+        payment_url: Some("https://checkout.sumopod.test/IDSMP-list-fallback-1".to_string()),
+    })
+    .await?;
+
+    {
+        let pay1_code = pay1.payment_code.clone();
+        let _http = client::fake().with(
+            "sandbox.sumopod.test/*",
+            move |req: &laravel::http::client::Request| {
+                if req.method() == laravel::http::Method::GET
+                    && req.url().contains("/IDSMP-list-fallback-1")
+                {
+                    return client::response().status(404);
+                }
+                if req.method() == laravel::http::Method::GET && req.url().contains("order_id=") {
+                    return client::response().json(json!({
+                        "data": [
+                            {
+                                "payment_id": "IDSMP-list-fallback-1",
+                                "order_id": pay1_code,
+                                "status": "cancel"
+                            }
+                        ]
+                    }));
+                }
+                client::response().json(json!({
+                    "payment_id": "IDSMP-list-fallback-2",
+                    "payment_link_url": "https://checkout.sumopod.test/IDSMP-list-fallback-2",
+                    "payment_code": "00020101021226660014ID.CO.QRIS.FB2",
+                    "fee": 1000,
+                    "net_amount": 149000
+                }))
+            },
+        );
+
+        app.get(format!("/bayar/{}", inv1.public_token))
+            .await
+            .assert_redirect_to("https://checkout.sumopod.test/IDSMP-list-fallback-2");
+
+        assert_eq!(
+            Payment::find_or_fail(pay1.id).await?.status,
+            PaymentStatus::Cancelled
+        );
+    }
+
+    // Case 2: Sumopod returns 404 on ALL GET endpoints -> Admin clicks Reset QRIS Link -> marks Cancelled -> fresh link works
+    let sub2 = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+    })
+    .await?;
+    let mut inv2 = billing::issue_invoice_for_subscription(&sub2)
+        .await?
+        .expect("inv2");
+    update!(inv2 {
+        payment_attempt_count: 1,
+    })
+    .await?;
+    let pay2 = create!(Payment {
+        invoice_id: inv2.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", inv2.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("IDSMP-no-get-api-1".to_string()),
+        amount: inv2.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: inv2.total_amount.clone(),
+        status: PaymentStatus::Pending,
+        payment_url: Some("https://checkout.sumopod.test/IDSMP-no-get-api-1".to_string()),
+    })
+    .await?;
+
+    {
+        let _http = client::fake().with(
+            "sandbox.sumopod.test/*",
+            |req: &laravel::http::client::Request| {
+                if req.method() == laravel::http::Method::GET {
+                    return client::response().status(404);
+                }
+                client::response().json(json!({
+                    "payment_id": "IDSMP-no-get-api-2",
+                    "payment_link_url": "https://checkout.sumopod.test/IDSMP-no-get-api-2",
+                    "payment_code": "00020101021226660014ID.CO.QRIS.NEW2",
+                    "fee": 1000,
+                    "net_amount": 149000
+                }))
+            },
+        );
+
+        app.post(format!("/admin/invoices/{}/reset-payment", inv2.id))
+            .acting_as(&admin)
+            .await
+            .assert_redirect();
+
+        assert_eq!(
+            Payment::find_or_fail(pay2.id).await?.status,
+            PaymentStatus::Cancelled
+        );
+
+        app.get(format!("/bayar/{}", inv2.public_token))
+            .await
+            .assert_redirect_to("https://checkout.sumopod.test/IDSMP-no-get-api-2");
+    }
+
+    Ok(())
+}

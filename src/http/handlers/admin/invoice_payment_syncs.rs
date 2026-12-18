@@ -10,7 +10,8 @@ pub async fn store(invoice: Invoice) -> laravel::Result<Redirect> {
         return Ok(Redirect::back());
     }
 
-    match sumopod::sync_invoice_pending_payments(&invoice).await? {
+    let report = sumopod::sync_invoice_pending_payments(&invoice).await?;
+    match report.outcome {
         SyncOutcome::Paid => {
             inertia::flash(
                 "toast",
@@ -38,7 +39,10 @@ pub async fn store(invoice: Invoice) -> laravel::Result<Redirect> {
         SyncOutcome::Unchanged => {
             inertia::flash(
                 "toast",
-                "No status change detected from Sumopod (still pending or no active gateway attempt).",
+                format!(
+                    "No status change from Sumopod ({}). If already cancelled in Sumopod, click Reset QRIS Link to generate a new payment link.",
+                    report.detail
+                ),
             )?;
         }
     }

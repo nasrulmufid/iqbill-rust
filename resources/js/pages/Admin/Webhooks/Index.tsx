@@ -61,6 +61,7 @@ export default function WebhooksIndex({ logs, pagination, status: initialStatus 
                 <table className="min-w-full divide-y divide-slate-200 text-sm">
                     <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                         <tr>
+                            <th className="px-4 py-3">Time</th>
                             <th className="px-4 py-3">Event / Ref</th>
                             <th className="px-4 py-3">Auth</th>
                             <th className="px-4 py-3">HTTP</th>
@@ -71,6 +72,9 @@ export default function WebhooksIndex({ logs, pagination, status: initialStatus 
                     <tbody className="divide-y divide-slate-100">
                         {logs.map((l) => (
                             <tr key={l.id}>
+                                <td className="px-4 py-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                                    {l.created_at ?? '—'}
+                                </td>
                                 <td className="px-4 py-3">
                                     <p className="font-mono text-xs font-semibold text-slate-900">{l.event_type}</p>
                                     <p className="font-mono text-[11px] text-slate-500">
@@ -90,7 +94,7 @@ export default function WebhooksIndex({ logs, pagination, status: initialStatus 
                         ))}
                         {logs.length === 0 && (
                             <tr>
-                                <td colSpan={5} className="px-4 py-8 text-center text-sm text-slate-500">
+                                <td colSpan={6} className="px-4 py-8 text-center text-sm text-slate-500">
                                     No webhook events recorded yet.
                                 </td>
                             </tr>

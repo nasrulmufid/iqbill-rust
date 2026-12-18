@@ -202,14 +202,70 @@ pub enum SyncOutcome {
     Failed,
 }
 
+#[derive(Debug, Clone)]
+pub struct SyncReport {
+    pub outcome: SyncOutcome,
+    pub detail: String,
+}
+
 fn normalize_remote_payment_status(raw: &str) -> Option<PaymentStatus> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "completed" | "paid" | "settled" | "success" => Some(PaymentStatus::Paid),
-        "cancelled" | "canceled" | "voided" => Some(PaymentStatus::Cancelled),
-        "expired" => Some(PaymentStatus::Expired),
-        "failed" | "declined" | "rejected" => Some(PaymentStatus::Failed),
+        "completed" | "paid" | "settled" | "settlement" | "success" | "succeeded" => {
+            Some(PaymentStatus::Paid)
+        }
+        "cancelled" | "canceled" | "cancel" | "void" | "voided" | "aborted" | "revoked" => {
+            Some(PaymentStatus::Cancelled)
+        }
+        "expired" | "expire" | "timeout" | "timed_out" => Some(PaymentStatus::Expired),
+        "failed" | "fail" | "declined" | "rejected" | "error" => Some(PaymentStatus::Failed),
         _ => None,
     }
+}
+
+fn extract_payment_object(raw: &Value) -> &Value {
+    if raw["data"].is_object() {
+        &raw["data"]
+    } else if raw["payment"].is_object() {
+        &raw["payment"]
+    } else if raw["transaction"].is_object() {
+        &raw["transaction"]
+    } else {
+        raw
+    }
+}
+
+fn extract_remote_status_str(obj: &Value) -> Option<&str> {
+    obj["status"]
+        .as_str()
+        .or_else(|| obj["payment_status"].as_str())
+        .or_else(|| obj["transaction_status"].as_str())
+        .or_else(|| obj["state"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn find_payment_in_list<'a>(
+    raw: &'a Value,
+    external_ref: Option<&str>,
+    payment_code: &str,
+) -> Option<&'a Value> {
+    let items = raw["data"]
+        .as_array()
+        .or_else(|| raw["payments"].as_array())
+        .or_else(|| raw["items"].as_array())
+        .or_else(|| raw["results"].as_array())
+        .or_else(|| raw.as_array())?;
+
+    items.iter().find(|item| {
+        let item_ext = item["payment_id"]
+            .as_str()
+            .or_else(|| item["id"].as_str())
+            .or_else(|| item["reference"].as_str())
+            .map(str::trim);
+        let item_order = item["order_id"].as_str().map(str::trim);
+
+        external_ref.is_some_and(|ext| item_ext == Some(ext)) || item_order == Some(payment_code)
+    })
 }
 
 fn resolve_webhook_event_status(
@@ -218,7 +274,7 @@ fn resolve_webhook_event_status(
 ) -> Option<PaymentStatus> {
     match event_type_lower {
         "payment.completed" | "payment.paid" | "payment.settled" => Some(PaymentStatus::Paid),
-        "payment.cancelled" | "payment.canceled" | "payment.voided" => {
+        "payment.cancelled" | "payment.canceled" | "payment.cancel" | "payment.voided" => {
             Some(PaymentStatus::Cancelled)
         }
         "payment.expired" => Some(PaymentStatus::Expired),
@@ -227,12 +283,107 @@ fn resolve_webhook_event_status(
     }
 }
 
+async fn apply_remote_payment_json(
+    payment: &mut Payment,
+    data: &Value,
+    now: Timestamp,
+) -> laravel::Result<Option<SyncReport>> {
+    if let Some(raw_status) = extract_remote_status_str(data)
+        && let Some(remote_status) = normalize_remote_payment_status(raw_status)
+    {
+        match remote_status {
+            PaymentStatus::Paid => {
+                let mut invoice = Invoice::find_or_fail(payment.invoice_id).await?;
+                if invoice.status != InvoiceStatus::Cancelled
+                    && invoice.status != InvoiceStatus::Paid
+                {
+                    let pass_through_match = matches_pass_through_fee(payment, &invoice, data);
+                    apply_sumopod_settlement(payment, &mut invoice, data, pass_through_match)
+                        .await?;
+                    return Ok(Some(SyncReport {
+                        outcome: SyncOutcome::Paid,
+                        detail: format!("Sumopod reported status '{raw_status}'."),
+                    }));
+                }
+            }
+            PaymentStatus::Cancelled => {
+                update!(payment {
+                    status: PaymentStatus::Cancelled,
+                })
+                .await?;
+                return Ok(Some(SyncReport {
+                    outcome: SyncOutcome::Cancelled,
+                    detail: format!("Sumopod reported status '{raw_status}'."),
+                }));
+            }
+            PaymentStatus::Expired => {
+                update!(payment {
+                    status: PaymentStatus::Expired,
+                })
+                .await?;
+                return Ok(Some(SyncReport {
+                    outcome: SyncOutcome::Expired,
+                    detail: format!("Sumopod reported status '{raw_status}'."),
+                }));
+            }
+            PaymentStatus::Failed => {
+                update!(payment {
+                    status: PaymentStatus::Failed,
+                })
+                .await?;
+                return Ok(Some(SyncReport {
+                    outcome: SyncOutcome::Failed,
+                    detail: format!("Sumopod reported status '{raw_status}'."),
+                }));
+            }
+            PaymentStatus::Pending => {}
+        }
+    }
+
+    let remote_cancelled = data["is_cancelled"].as_bool().unwrap_or(false)
+        || data["cancelled"].as_bool().unwrap_or(false)
+        || data["canceled"].as_bool().unwrap_or(false);
+    if remote_cancelled {
+        update!(payment {
+            status: PaymentStatus::Cancelled,
+        })
+        .await?;
+        return Ok(Some(SyncReport {
+            outcome: SyncOutcome::Cancelled,
+            detail: "Sumopod reported cancelled=true.".to_string(),
+        }));
+    }
+
+    let remote_expired = data["is_expired"].as_bool().unwrap_or(false)
+        || data["expired"].as_bool().unwrap_or(false)
+        || data["expires_at"]
+            .as_str()
+            .and_then(|s| s.parse::<Timestamp>().ok())
+            .is_some_and(|exp| exp <= now);
+
+    if remote_expired {
+        update!(payment {
+            status: PaymentStatus::Expired,
+        })
+        .await?;
+        return Ok(Some(SyncReport {
+            outcome: SyncOutcome::Expired,
+            detail: "Sumopod reported payment link expired.".to_string(),
+        }));
+    }
+
+    Ok(None)
+}
+
 pub async fn sync_payment_status(
     payment: &mut Payment,
     settings: &CompanySetting,
-) -> laravel::Result<SyncOutcome> {
+) -> laravel::Result<SyncReport> {
     if payment.status != PaymentStatus::Pending || payment.gateway != "sumopod_qris" {
-        return Ok(SyncOutcome::Unchanged);
+        return Ok(SyncReport {
+            outcome: SyncOutcome::Unchanged,
+            detail: "Payment is not a pending Sumopod QRIS attempt.".to_string(),
+        });
     }
 
     let now = laravel::now().timestamp();
@@ -241,102 +392,123 @@ pub async fn sync_payment_status(
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
+    let external_ref = payment
+        .external_reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    if let (Some(api_key), Some(external_ref)) = (
-        api_key,
-        payment
-            .external_reference
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) {
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut got_authoritative_direct_response = false;
+
+    if let Some(api_key) = api_key {
         let endpoint = payments_endpoint(settings);
-        let status_url = format!("{}/{}", endpoint.trim_end_matches('/'), external_ref);
+        let base_url = endpoint.trim_end_matches('/');
 
-        if let Ok(response) = client::get(&status_url)
-            .accept_json()
-            .header("x-api-key", api_key)
-            .await
-        {
-            if response.status().as_u16() == 410 {
-                update!(payment {
-                    status: PaymentStatus::Expired,
-                })
-                .await?;
-                return Ok(SyncOutcome::Expired);
-            }
-
-            if response.successful()
-                && let Ok(raw) = response.json::<Value>()
+        if let Some(ref ext) = external_ref {
+            let status_url = format!("{base_url}/{ext}");
+            match client::get(&status_url)
+                .accept_json()
+                .header("x-api-key", api_key)
+                .await
             {
-                let data = if raw["data"].is_object() {
-                    &raw["data"]
-                } else {
-                    &raw
-                };
+                Ok(response) => {
+                    let code = response.status().as_u16();
+                    if code == 410 {
+                        update!(payment {
+                            status: PaymentStatus::Expired,
+                        })
+                        .await?;
+                        return Ok(SyncReport {
+                            outcome: SyncOutcome::Expired,
+                            detail: "Sumopod returned HTTP 410 Gone.".to_string(),
+                        });
+                    }
 
-                if let Some(remote_status) = data["status"]
-                    .as_str()
-                    .and_then(normalize_remote_payment_status)
-                {
-                    match remote_status {
-                        PaymentStatus::Paid => {
-                            let mut invoice = Invoice::find_or_fail(payment.invoice_id).await?;
-                            if invoice.status != InvoiceStatus::Cancelled
-                                && invoice.status != InvoiceStatus::Paid
+                    if response.successful() {
+                        if let Ok(raw) = response.json::<Value>() {
+                            let data = extract_payment_object(&raw);
+                            if let Some(report) =
+                                apply_remote_payment_json(payment, data, now).await?
                             {
-                                let pass_through_match =
-                                    matches_pass_through_fee(payment, &invoice, data);
-                                apply_sumopod_settlement(
-                                    payment,
-                                    &mut invoice,
-                                    data,
-                                    pass_through_match,
-                                )
-                                .await?;
-                                return Ok(SyncOutcome::Paid);
+                                return Ok(report);
                             }
+                            got_authoritative_direct_response = true;
+                            if let Some(st) = extract_remote_status_str(data) {
+                                diagnostics.push(format!("GET /{ext} -> HTTP {code}, status='{st}'"));
+                            } else {
+                                diagnostics.push(format!("GET /{ext} -> HTTP {code} (no status field)"));
+                            }
+                        } else {
+                            diagnostics.push(format!("GET /{ext} -> HTTP {code} (non-JSON body)"));
                         }
-                        PaymentStatus::Cancelled => {
-                            update!(payment {
-                                status: PaymentStatus::Cancelled,
-                            })
-                            .await?;
-                            return Ok(SyncOutcome::Cancelled);
-                        }
-                        PaymentStatus::Expired => {
-                            update!(payment {
-                                status: PaymentStatus::Expired,
-                            })
-                            .await?;
-                            return Ok(SyncOutcome::Expired);
-                        }
-                        PaymentStatus::Failed => {
-                            update!(payment {
-                                status: PaymentStatus::Failed,
-                            })
-                            .await?;
-                            return Ok(SyncOutcome::Failed);
-                        }
-                        PaymentStatus::Pending => {}
+                    } else {
+                        diagnostics.push(format!("GET /{ext} -> HTTP {code}"));
                     }
                 }
-
-                let remote_expired = data["is_expired"].as_bool().unwrap_or(false)
-                    || data["expires_at"]
-                        .as_str()
-                        .and_then(|s| s.parse::<Timestamp>().ok())
-                        .is_some_and(|exp| exp <= now);
-
-                if remote_expired {
-                    update!(payment {
-                        status: PaymentStatus::Expired,
-                    })
-                    .await?;
-                    return Ok(SyncOutcome::Expired);
+                Err(e) => {
+                    diagnostics.push(format!("GET /{ext} error: {e}"));
                 }
             }
         }
+
+        if !got_authoritative_direct_response {
+            let list_candidates = [
+                format!("{base_url}?order_id={}", payment.payment_code),
+                base_url.to_string(),
+            ];
+            for (idx, candidate_url) in list_candidates.iter().enumerate() {
+                let label = if idx == 0 {
+                    "GET /payments?order_id=..."
+                } else {
+                    "GET /payments"
+                };
+                match client::get(candidate_url)
+                    .accept_json()
+                    .header("x-api-key", api_key)
+                    .await
+                {
+                    Ok(response) => {
+                        let code = response.status().as_u16();
+                        if response.successful() {
+                            if let Ok(raw) = response.json::<Value>() {
+                                if let Some(item) = find_payment_in_list(
+                                    &raw,
+                                    external_ref.as_deref(),
+                                    &payment.payment_code,
+                                ) {
+                                    if let Some(report) =
+                                        apply_remote_payment_json(payment, item, now).await?
+                                    {
+                                        return Ok(report);
+                                    }
+                                    if let Some(st) = extract_remote_status_str(item) {
+                                        diagnostics
+                                            .push(format!("{label} -> HTTP {code}, status='{st}'"));
+                                    } else {
+                                        diagnostics.push(format!(
+                                            "{label} -> HTTP {code} (matched, no status)"
+                                        ));
+                                    }
+                                    break;
+                                }
+                                diagnostics.push(format!("{label} -> HTTP {code} (not found in list)"));
+                            } else {
+                                diagnostics.push(format!("{label} -> HTTP {code} (non-JSON)"));
+                            }
+                        } else {
+                            diagnostics.push(format!("{label} -> HTTP {code}"));
+                        }
+                    }
+                    Err(e) => {
+                        diagnostics.push(format!("{label} error: {e}"));
+                    }
+                }
+            }
+        }
+    } else {
+        diagnostics.push("Sumopod API key not configured".to_string());
     }
 
     if payment.qris_expires_at.is_some_and(|exp| exp <= now) {
@@ -344,13 +516,25 @@ pub async fn sync_payment_status(
             status: PaymentStatus::Expired,
         })
         .await?;
-        return Ok(SyncOutcome::Expired);
+        return Ok(SyncReport {
+            outcome: SyncOutcome::Expired,
+            detail: "Local QRIS expiry timestamp has passed.".to_string(),
+        });
     }
 
-    Ok(SyncOutcome::Unchanged)
+    let detail = if diagnostics.is_empty() {
+        "No status change detected from Sumopod.".to_string()
+    } else {
+        diagnostics.join("; ")
+    };
+
+    Ok(SyncReport {
+        outcome: SyncOutcome::Unchanged,
+        detail,
+    })
 }
 
-pub async fn sync_invoice_pending_payments(invoice: &Invoice) -> laravel::Result<SyncOutcome> {
+pub async fn sync_invoice_pending_payments(invoice: &Invoice) -> laravel::Result<SyncReport> {
     let settings = CompanySetting::current().await?;
     let pending = Payment::query()
         .filter(
@@ -362,18 +546,70 @@ pub async fn sync_invoice_pending_payments(invoice: &Invoice) -> laravel::Result
         .get()
         .await?;
 
-    let mut result = SyncOutcome::Unchanged;
+    if pending.is_empty() {
+        return Ok(SyncReport {
+            outcome: SyncOutcome::Unchanged,
+            detail: "No pending Sumopod QRIS attempt found for this invoice.".to_string(),
+        });
+    }
+
+    let mut result = SyncReport {
+        outcome: SyncOutcome::Unchanged,
+        detail: String::new(),
+    };
+    let mut details: Vec<String> = Vec::new();
     for mut payment in pending {
-        let outcome = sync_payment_status(&mut payment, &settings).await?;
-        if outcome == SyncOutcome::Paid {
-            return Ok(SyncOutcome::Paid);
+        let report = sync_payment_status(&mut payment, &settings).await?;
+        if report.outcome == SyncOutcome::Paid {
+            return Ok(report);
         }
-        if outcome != SyncOutcome::Unchanged && result == SyncOutcome::Unchanged {
-            result = outcome;
+        if !report.detail.is_empty() {
+            details.push(report.detail.clone());
+        }
+        if report.outcome != SyncOutcome::Unchanged && result.outcome == SyncOutcome::Unchanged {
+            result = report;
         }
     }
 
+    if result.outcome == SyncOutcome::Unchanged {
+        result.detail = details.join(" | ");
+    }
+
     Ok(result)
+}
+
+pub async fn reset_invoice_pending_payments(invoice: &Invoice) -> laravel::Result<SyncReport> {
+    let sync_report = sync_invoice_pending_payments(invoice).await?;
+    if sync_report.outcome == SyncOutcome::Paid {
+        return Ok(sync_report);
+    }
+
+    let pending = Payment::query()
+        .filter(
+            Payment::invoice_id.eq(invoice.id)
+                & Payment::gateway.eq("sumopod_qris")
+                & Payment::status.eq(PaymentStatus::Pending),
+        )
+        .get()
+        .await?;
+
+    if pending.is_empty() {
+        return Ok(sync_report);
+    }
+
+    let mut reset_count = 0usize;
+    for mut payment in pending {
+        update!(payment {
+            status: PaymentStatus::Cancelled,
+        })
+        .await?;
+        reset_count += 1;
+    }
+
+    Ok(SyncReport {
+        outcome: SyncOutcome::Cancelled,
+        detail: format!("Marked {reset_count} pending QRIS attempt(s) as cancelled."),
+    })
 }
 
 pub async fn get_or_create_active_session(invoice: &Invoice) -> Result<Payment, String> {
@@ -753,9 +989,11 @@ pub async fn settle_webhook(
         .unwrap_or("")
         .to_string();
     let event_type_lower = event_type.to_ascii_lowercase();
-    let data = &payload["data"];
+    let data = extract_payment_object(&payload);
     let external_ref = data["payment_id"]
         .as_str()
+        .or_else(|| data["id"].as_str())
+        .or_else(|| data["reference"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -816,8 +1054,10 @@ pub async fn settle_webhook(
         return Ok((422, json!({ "received": false, "error": "invalid_payload" })));
     }
 
-    let resolved_status =
-        resolve_webhook_event_status(&event_type_lower, data["status"].as_str());
+    let resolved_status = resolve_webhook_event_status(
+        &event_type_lower,
+        extract_remote_status_str(data).or_else(|| extract_remote_status_str(&payload)),
+    );
 
     if resolved_status == Some(PaymentStatus::Paid) {
         let payment = find_sumopod_payment(external_ref.as_deref(), order_id.as_deref()).await?;
