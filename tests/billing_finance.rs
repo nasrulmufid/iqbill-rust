@@ -153,3 +153,113 @@ async fn finance_can_record_manual_invoice_payment_and_export_finance_xlsx(
 
     Ok(())
 }
+
+#[laravel::test]
+async fn receive_cash_and_manual_payment_send_whatsapp_and_telegram_notifications(
+    app: Application,
+) -> laravel::Result<()> {
+    app.seed(app::seeders::notification_templates).await;
+
+    let mut settings = app::models::CompanySetting::current().await?;
+    laravel::model::update!(settings {
+        wa_gateway_url: Some("http://gowa-cash.test:3000".to_string()),
+        wa_device_id: Some("iqbill".to_string()),
+        wa_basic_auth_user: Some("admin".to_string()),
+        wa_basic_auth_password_encrypted: Some("secret_gowa"),
+        telegram_enabled: true,
+        telegram_notify_payment: true,
+        telegram_bot_token_encrypted: Some("998877:CASHTEST"),
+        telegram_chat_id: Some("-100555666".to_string()),
+    })
+    .await?;
+
+    let finance = User::factory().finance().create().await?;
+    let customer = create!(Customer::factory() {
+        full_name: "Budi Cash",
+        phone_whatsapp: "6281234567890",
+    })
+    .await?;
+    let package = create!(Package::factory() {
+        name: "Home Fiber 20 Mbps",
+    })
+    .await?;
+    let router = MikrotikRouter::factory().create().await?;
+
+    let sub1 = create!(Subscription::factory() {
+        customer: &customer,
+        package: &package,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        next_billing_date: Date::constant(2026, 12, 10),
+    })
+    .await?;
+
+    let http = laravel::http::client::fake()
+        .with(
+            "gowa-cash.test:3000/send/message",
+            json!({ "code": "SUCCESS", "message": "Message sent" }),
+        )
+        .with(
+            "api.telegram.org/*",
+            json!({ "ok": true, "result": { "message_id": 101 } }),
+        );
+
+    // 1. Admin Receive Cash on subscription
+    app.post(format!("/admin/subscriptions/{}/receive-cash", sub1.id))
+        .acting_as(&finance)
+        .await
+        .assert_redirect();
+
+    http.assert_sent(|req| {
+        req.url().contains("gowa-cash.test:3000/send/message")
+            && req.data()["phone"]
+                .as_str()
+                .is_some_and(|p| p.contains("6281234567890"))
+            && req.data()["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Budi Cash") && m.contains("Home Fiber 20 Mbps"))
+    });
+    http.assert_sent(|req| {
+        req.url().contains("api.telegram.org/")
+            && req.data()["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Manual Cash") && t.contains("Budi Cash"))
+    });
+    http.assert_sent_count(2);
+
+    let wa_logs = app::models::WhatsappNotificationLog::query()
+        .filter(app::models::WhatsappNotificationLog::template_type.eq("payment_receipt"))
+        .get()
+        .await?;
+    assert_eq!(wa_logs.len(), 1);
+    assert_eq!(wa_logs[0].delivery_status, "sent");
+
+    // 2. Admin Mark Paid (Cash) on specific invoice
+    let sub2 = create!(Subscription::factory() {
+        customer: &customer,
+        package: &package,
+        router: &router,
+        status: SubscriptionStatus::Isolated,
+        next_billing_date: Date::constant(2026, 12, 1),
+    })
+    .await?;
+    let inv2 = billing::issue_invoice_for_subscription(&sub2)
+        .await?
+        .expect("invoice 2");
+
+    app.post(format!("/admin/invoices/{}/manual-payment", inv2.id))
+        .acting_as(&finance)
+        .await
+        .assert_redirect();
+
+    http.assert_sent_count(4);
+    assert_eq!(
+        app::models::WhatsappNotificationLog::query()
+            .filter(app::models::WhatsappNotificationLog::template_type.eq("payment_receipt"))
+            .count()
+            .await?,
+        2
+    );
+
+    Ok(())
+}

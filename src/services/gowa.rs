@@ -967,11 +967,20 @@ pub async fn send_template_notification(
             .unwrap_or_else(|| "[{company_name}] Pemberitahuan untuk {customer_name}.".to_string()),
     };
 
-    let sub = Subscription::query()
-        .filter(Subscription::customer_id.eq(customer.id))
-        .order_by(Subscription::id.desc())
-        .first()
-        .await?;
+    let sub = match invoice {
+        Some(inv) => Subscription::find(inv.subscription_id).await?,
+        None => None,
+    };
+    let sub = match sub {
+        Some(s) => Some(s),
+        None => {
+            Subscription::query()
+                .filter(Subscription::customer_id.eq(customer.id))
+                .order_by(Subscription::id.desc())
+                .first()
+                .await?
+        }
+    };
     let pkg_name = match &sub {
         Some(s) => Package::find(s.package_id)
             .await?

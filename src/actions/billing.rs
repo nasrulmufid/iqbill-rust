@@ -236,6 +236,16 @@ pub async fn receive_cash(
     actor: Option<&User>,
     ip_address: Option<&str>,
 ) -> laravel::Result<(Invoice, Payment)> {
+    receive_cash_internal(subscription, explicit_invoice, actor, ip_address, true).await
+}
+
+async fn receive_cash_internal(
+    subscription: &Subscription,
+    explicit_invoice: Option<&Invoice>,
+    actor: Option<&User>,
+    ip_address: Option<&str>,
+    send_notifications: bool,
+) -> laravel::Result<(Invoice, Payment)> {
     let mut sub = Subscription::find_or_fail(subscription.id).await?;
 
     if matches!(
@@ -402,6 +412,25 @@ pub async fn receive_cash(
         created_at: Some(now),
     })
     .await?;
+
+    if send_notifications {
+        crate::services::telegram::notify_payment_received(&payment).await;
+
+        if let Ok(settings) = CompanySetting::current().await
+            && settings
+                .wa_gateway_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            && let Ok(Some(customer)) = Customer::find(invoice.customer_id).await
+        {
+            let _ = crate::services::gowa::send_template_notification(
+                &customer,
+                "payment_receipt",
+                Some(&invoice),
+            )
+            .await;
+        }
+    }
 
     Ok((invoice, payment))
 }
@@ -854,7 +883,7 @@ pub async fn register_customer(
 
         if is_cash {
             let inv = issue_invoice_for_subscription(&sub).await?;
-            let _ = receive_cash(&sub, inv.as_ref(), actor, ip_address).await?;
+            let _ = receive_cash_internal(&sub, inv.as_ref(), actor, ip_address, false).await?;
         } else if let Some(inv) = issue_invoice_for_subscription(&sub).await? {
             let settings = CompanySetting::current().await?;
 
