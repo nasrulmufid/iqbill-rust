@@ -54,7 +54,7 @@ pub async fn store(request: Request) -> laravel::Result<Response> {
             .map(|s| s.chars().take(60).collect::<String>());
         let event_type = decoded
             .as_ref()
-            .and_then(|v| v["event_type"].as_str())
+            .and_then(|v| v["event_type"].as_str().or_else(|| v["type"].as_str()))
             .unwrap_or("unknown");
 
         let logged_payload = json!({

@@ -166,40 +166,34 @@ pub async fn show(
     user.authorize(InvoicePolicy::view, &invoice).await?;
 
     let customer = Customer::find_or_fail(invoice.customer_id).await?;
-    let subscription = Subscription::find_or_fail(invoice.subscription_id).await?;
+    let mut subscription = Subscription::find_or_fail(invoice.subscription_id).await?;
     let package = Package::find_or_fail(subscription.package_id).await?;
     let company = CompanySetting::current().await?;
 
-    let mut all_payments = Payment::query()
-        .filter(Payment::invoice_id.eq(invoice.id))
-        .order_by(Payment::id.desc())
-        .get()
-        .await?;
-
-    let has_active_pending = all_payments.iter().any(|p| {
-        p.status == PaymentStatus::Pending
-            && p.qris_expires_at
-                .is_none_or(|exp| exp > laravel::now().timestamp())
-            && (p.payment_url.is_some() || p.qris_string.is_some())
-    });
-
+    let mut invoice = invoice;
     let mut session_error: Option<String> = None;
     if matches!(invoice.status, InvoiceStatus::Unpaid | InvoiceStatus::Overdue)
-        && !has_active_pending
         && company
             .sumopod_api_key_encrypted
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty())
     {
         match crate::services::sumopod::get_or_create_active_session(&invoice).await {
-            Ok(new_payment) => {
-                all_payments.insert(0, new_payment);
+            Ok(_) => {
+                invoice = Invoice::find_or_fail(invoice.id).await?;
+                subscription = Subscription::find_or_fail(invoice.subscription_id).await?;
             }
             Err(err) => {
                 session_error = Some(err);
             }
         }
     }
+
+    let all_payments = Payment::query()
+        .filter(Payment::invoice_id.eq(invoice.id))
+        .order_by(Payment::id.desc())
+        .get()
+        .await?;
 
     let active_payment = all_payments.iter().find(|p| {
         p.status == PaymentStatus::Pending

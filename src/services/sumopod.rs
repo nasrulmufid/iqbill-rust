@@ -193,22 +193,234 @@ pub fn payments_endpoint(settings: &CompanySetting) -> String {
     }
 }
 
-pub async fn get_or_create_active_session(invoice: &Invoice) -> Result<Payment, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Unchanged,
+    Paid,
+    Cancelled,
+    Expired,
+    Failed,
+}
+
+fn normalize_remote_payment_status(raw: &str) -> Option<PaymentStatus> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "paid" | "settled" | "success" => Some(PaymentStatus::Paid),
+        "cancelled" | "canceled" | "voided" => Some(PaymentStatus::Cancelled),
+        "expired" => Some(PaymentStatus::Expired),
+        "failed" | "declined" | "rejected" => Some(PaymentStatus::Failed),
+        _ => None,
+    }
+}
+
+fn resolve_webhook_event_status(
+    event_type_lower: &str,
+    data_status_lower: Option<&str>,
+) -> Option<PaymentStatus> {
+    match event_type_lower {
+        "payment.completed" | "payment.paid" | "payment.settled" => Some(PaymentStatus::Paid),
+        "payment.cancelled" | "payment.canceled" | "payment.voided" => {
+            Some(PaymentStatus::Cancelled)
+        }
+        "payment.expired" => Some(PaymentStatus::Expired),
+        "payment.failed" => Some(PaymentStatus::Failed),
+        _ => data_status_lower.and_then(normalize_remote_payment_status),
+    }
+}
+
+pub async fn sync_payment_status(
+    payment: &mut Payment,
+    settings: &CompanySetting,
+) -> laravel::Result<SyncOutcome> {
+    if payment.status != PaymentStatus::Pending || payment.gateway != "sumopod_qris" {
+        return Ok(SyncOutcome::Unchanged);
+    }
+
     let now = laravel::now().timestamp();
-    if let Ok(Some(existing)) = Payment::query()
+    let api_key = settings
+        .sumopod_api_key_encrypted
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    if let (Some(api_key), Some(external_ref)) = (
+        api_key,
+        payment
+            .external_reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let endpoint = payments_endpoint(settings);
+        let status_url = format!("{}/{}", endpoint.trim_end_matches('/'), external_ref);
+
+        if let Ok(response) = client::get(&status_url)
+            .accept_json()
+            .header("x-api-key", api_key)
+            .await
+        {
+            if response.status().as_u16() == 410 {
+                update!(payment {
+                    status: PaymentStatus::Expired,
+                })
+                .await?;
+                return Ok(SyncOutcome::Expired);
+            }
+
+            if response.successful()
+                && let Ok(raw) = response.json::<Value>()
+            {
+                let data = if raw["data"].is_object() {
+                    &raw["data"]
+                } else {
+                    &raw
+                };
+
+                if let Some(remote_status) = data["status"]
+                    .as_str()
+                    .and_then(normalize_remote_payment_status)
+                {
+                    match remote_status {
+                        PaymentStatus::Paid => {
+                            let mut invoice = Invoice::find_or_fail(payment.invoice_id).await?;
+                            if invoice.status != InvoiceStatus::Cancelled
+                                && invoice.status != InvoiceStatus::Paid
+                            {
+                                let pass_through_match =
+                                    matches_pass_through_fee(payment, &invoice, data);
+                                apply_sumopod_settlement(
+                                    payment,
+                                    &mut invoice,
+                                    data,
+                                    pass_through_match,
+                                )
+                                .await?;
+                                return Ok(SyncOutcome::Paid);
+                            }
+                        }
+                        PaymentStatus::Cancelled => {
+                            update!(payment {
+                                status: PaymentStatus::Cancelled,
+                            })
+                            .await?;
+                            return Ok(SyncOutcome::Cancelled);
+                        }
+                        PaymentStatus::Expired => {
+                            update!(payment {
+                                status: PaymentStatus::Expired,
+                            })
+                            .await?;
+                            return Ok(SyncOutcome::Expired);
+                        }
+                        PaymentStatus::Failed => {
+                            update!(payment {
+                                status: PaymentStatus::Failed,
+                            })
+                            .await?;
+                            return Ok(SyncOutcome::Failed);
+                        }
+                        PaymentStatus::Pending => {}
+                    }
+                }
+
+                let remote_expired = data["is_expired"].as_bool().unwrap_or(false)
+                    || data["expires_at"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Timestamp>().ok())
+                        .is_some_and(|exp| exp <= now);
+
+                if remote_expired {
+                    update!(payment {
+                        status: PaymentStatus::Expired,
+                    })
+                    .await?;
+                    return Ok(SyncOutcome::Expired);
+                }
+            }
+        }
+    }
+
+    if payment.qris_expires_at.is_some_and(|exp| exp <= now) {
+        update!(payment {
+            status: PaymentStatus::Expired,
+        })
+        .await?;
+        return Ok(SyncOutcome::Expired);
+    }
+
+    Ok(SyncOutcome::Unchanged)
+}
+
+pub async fn sync_invoice_pending_payments(invoice: &Invoice) -> laravel::Result<SyncOutcome> {
+    let settings = CompanySetting::current().await?;
+    let pending = Payment::query()
+        .filter(
+            Payment::invoice_id.eq(invoice.id)
+                & Payment::gateway.eq("sumopod_qris")
+                & Payment::status.eq(PaymentStatus::Pending),
+        )
+        .order_by(Payment::id.desc())
+        .get()
+        .await?;
+
+    let mut result = SyncOutcome::Unchanged;
+    for mut payment in pending {
+        let outcome = sync_payment_status(&mut payment, &settings).await?;
+        if outcome == SyncOutcome::Paid {
+            return Ok(SyncOutcome::Paid);
+        }
+        if outcome != SyncOutcome::Unchanged && result == SyncOutcome::Unchanged {
+            result = outcome;
+        }
+    }
+
+    Ok(result)
+}
+
+pub async fn get_or_create_active_session(invoice: &Invoice) -> Result<Payment, String> {
+    get_or_create_active_session_with_options(invoice, false).await
+}
+
+pub async fn get_or_create_active_session_with_options(
+    invoice: &Invoice,
+    force_new_if_unconfirmed: bool,
+) -> Result<Payment, String> {
+    let settings = CompanySetting::current()
+        .await
+        .map_err(|e| format!("Failed loading settings: {e}"))?;
+    let now = laravel::now().timestamp();
+
+    if let Ok(Some(mut existing)) = Payment::query()
         .filter(Payment::invoice_id.eq(invoice.id) & Payment::status.eq(PaymentStatus::Pending))
         .order_by(Payment::id.desc())
         .first()
         .await
-        && existing.qris_expires_at.is_none_or(|exp| exp > now)
-        && existing.payment_url.is_some()
     {
-        return Ok(existing);
-    }
+        if existing.gateway == "sumopod_qris" {
+            let _ = sync_payment_status(&mut existing, &settings).await;
+        } else if existing.qris_expires_at.is_some_and(|exp| exp <= now) {
+            let _ = update!(existing {
+                status: PaymentStatus::Expired,
+            })
+            .await;
+        }
 
-    let settings = CompanySetting::current()
-        .await
-        .map_err(|e| format!("Failed loading settings: {e}"))?;
+        if existing.status == PaymentStatus::Paid {
+            return Ok(existing);
+        }
+
+        if existing.status == PaymentStatus::Pending {
+            if force_new_if_unconfirmed {
+                let _ = update!(existing {
+                    status: PaymentStatus::Cancelled,
+                })
+                .await;
+            } else if existing.qris_expires_at.is_none_or(|exp| exp > now)
+                && existing.payment_url.is_some()
+            {
+                return Ok(existing);
+            }
+        }
+    }
 
     let api_key = settings
         .sumopod_api_key_encrypted
@@ -223,12 +435,16 @@ pub async fn get_or_create_active_session(invoice: &Invoice) -> Result<Payment, 
     } else {
         settings.payment_prefix.trim()
     };
-    let attempt = invoice.payment_attempt_count + 1;
-    let payment_code = format!("{prefix}-{}-{attempt:02}", invoice.invoice_number);
+    let fresh_invoice = Invoice::find_or_fail(invoice.id)
+        .await
+        .map_err(|e| format!("Invoice reload error: {e}"))?;
+    let attempt = fresh_invoice.payment_attempt_count + 1;
+    let payment_code = format!("{prefix}-{}-{attempt:02}", fresh_invoice.invoice_number);
 
     let app_url = laravel::config().app.url.trim_end_matches('/').to_string();
-    let return_url = format!("{app_url}/bayar/{}", invoice.public_token);
-    let amount_int = invoice
+    let return_url = format!("{app_url}/bayar/{}", fresh_invoice.public_token);
+    let cancel_return_url = format!("{return_url}?cancelled=1");
+    let amount_int = fresh_invoice
         .total_amount
         .to_string()
         .parse::<f64>()
@@ -244,7 +460,7 @@ pub async fn get_or_create_active_session(invoice: &Invoice) -> Result<Payment, 
             "currency": "IDR",
             "expires_in_hours": 24,
             "success_return_url": return_url,
-            "cancel_return_url": return_url,
+            "cancel_return_url": cancel_return_url,
             "payment_method_type_code": "QRIS",
         }))
         .await
@@ -375,6 +591,155 @@ pub async fn test_connection() -> (bool, String) {
     }
 }
 
+fn matches_pass_through_fee(payment: &Payment, invoice: &Invoice, data: &Value) -> bool {
+    let Some(paid_amt) = data["amount"].as_f64() else {
+        return false;
+    };
+    let incoming_amount = paid_amt.round() as i64;
+    let expected_payment_amount = payment
+        .amount
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        .round() as i64;
+    let expected_invoice_amount = invoice
+        .total_amount
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        .round() as i64;
+    let incoming_fee_int = data["fee"].as_f64().map(|f| f.round() as i64);
+    let incoming_net_int = data["net_amount"].as_f64().map(|n| n.round() as i64);
+
+    let exact_payment_match = (incoming_amount - expected_payment_amount).abs() <= 1;
+    !exact_payment_match
+        && incoming_fee_int.is_some_and(|f| f >= 0)
+        && incoming_net_int.is_some_and(|n| (n - expected_invoice_amount).abs() <= 1)
+        && (incoming_amount - (incoming_net_int.unwrap_or(0) + incoming_fee_int.unwrap_or(0)))
+            .abs()
+            <= 1
+}
+
+async fn apply_sumopod_settlement(
+    payment: &mut Payment,
+    invoice: &mut Invoice,
+    data: &Value,
+    pass_through_fee_match: bool,
+) -> laravel::Result<bool> {
+    let was_expired = payment.status == PaymentStatus::Expired;
+    let now = laravel::now().timestamp();
+    let settled_gross = if pass_through_fee_match
+        && let Some(paid_amt) = data["amount"].as_f64()
+    {
+        Decimal::from(paid_amt.round() as i64)
+    } else {
+        payment.amount.clone()
+    };
+    let fee = data["fee"]
+        .as_f64()
+        .map(|f| Decimal::from(f.round() as i64))
+        .unwrap_or_else(|| payment.gateway_fee.clone());
+    let net = data["net_amount"]
+        .as_f64()
+        .map(|f| Decimal::from(f.round() as i64))
+        .unwrap_or_else(|| settled_gross.clone() - fee.clone());
+    let paid_at_ts = data["paid_at"]
+        .as_str()
+        .and_then(|s| s.parse::<Timestamp>().ok())
+        .unwrap_or(now);
+    let settled_at_ts = data["settled_at"]
+        .as_str()
+        .and_then(|s| s.parse::<Timestamp>().ok())
+        .unwrap_or(now);
+
+    update!(payment {
+        amount: settled_gross,
+        status: PaymentStatus::Paid,
+        gateway_fee: fee,
+        net_amount: net,
+        paid_at: Some(paid_at_ts),
+        settled_at: Some(settled_at_ts),
+    })
+    .await?;
+
+    update!(invoice {
+        status: InvoiceStatus::Paid,
+        paid_at: Some(now),
+    })
+    .await?;
+
+    let siblings = Payment::query()
+        .filter(
+            Payment::invoice_id.eq(invoice.id)
+                & Payment::status.eq(PaymentStatus::Pending)
+                & Payment::id.ne(payment.id),
+        )
+        .get()
+        .await?;
+    for mut sib in siblings {
+        let _ = update!(sib {
+            status: PaymentStatus::Cancelled,
+        })
+        .await;
+    }
+
+    let mut sub = Subscription::find_or_fail(invoice.subscription_id).await?;
+    let next_billing = billing::add_days(invoice.billing_period_end, 1);
+    let resolved_next = if sub.next_billing_date > next_billing {
+        sub.next_billing_date
+    } else {
+        next_billing
+    };
+
+    if matches!(
+        sub.status,
+        SubscriptionStatus::Isolated | SubscriptionStatus::PendingInstallation
+    ) {
+        let activated = sub.activated_at.unwrap_or(now);
+        update!(sub {
+            status: SubscriptionStatus::Active,
+            activated_at: Some(activated),
+            isolated_at: None::<Timestamp>,
+            next_billing_date: resolved_next,
+            mikrotik_sync_status: "pending",
+            mikrotik_pending_action: Some("restore".to_string()),
+            mikrotik_pending_invoice_id: Some(invoice.id),
+            mikrotik_pending_notify: true,
+        })
+        .await?;
+        let _ = laravel::queue::dispatch(crate::jobs::MikrotikProvisioningJob {
+            subscription_id: sub.id,
+            action: "restore".to_string(),
+            triggered_by: "webhook_paid".to_string(),
+        })
+        .await;
+    } else {
+        update!(sub {
+            next_billing_date: resolved_next,
+        })
+        .await?;
+    }
+
+    crate::services::telegram::notify_payment_received(payment).await;
+
+    if let Ok(settings) = CompanySetting::current().await
+        && settings
+            .wa_gateway_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        && let Ok(Some(customer)) = Customer::find(invoice.customer_id).await
+    {
+        let _ = crate::services::gowa::send_template_notification(
+            &customer,
+            "payment_receipt",
+            Some(invoice),
+        )
+        .await;
+    }
+
+    Ok(was_expired)
+}
+
 pub async fn settle_webhook(
     svix_id: Option<&str>,
     headers_json: Value,
@@ -383,9 +748,11 @@ pub async fn settle_webhook(
 ) -> laravel::Result<(u16, Value)> {
     let event_type = payload["event_type"]
         .as_str()
+        .or_else(|| payload["type"].as_str())
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    let event_type_lower = event_type.to_ascii_lowercase();
     let data = &payload["data"];
     let external_ref = data["payment_id"]
         .as_str()
@@ -413,7 +780,7 @@ pub async fn settle_webhook(
         }
     }
 
-    if event_type == "payment.test" {
+    if event_type_lower == "payment.test" {
         record_webhook_log(
             svix_id,
             external_ref.as_deref(),
@@ -449,7 +816,10 @@ pub async fn settle_webhook(
         return Ok((422, json!({ "received": false, "error": "invalid_payload" })));
     }
 
-    if event_type == "payment.completed" {
+    let resolved_status =
+        resolve_webhook_event_status(&event_type_lower, data["status"].as_str());
+
+    if resolved_status == Some(PaymentStatus::Paid) {
         let payment = find_sumopod_payment(external_ref.as_deref(), order_id.as_deref()).await?;
         let Some(mut payment) = payment else {
             record_webhook_log(
@@ -519,22 +889,9 @@ pub async fn settle_webhook(
                 .parse::<f64>()
                 .unwrap_or(0.0)
                 .round() as i64;
-            let expected_invoice_amount = invoice
-                .total_amount
-                .to_string()
-                .parse::<f64>()
-                .unwrap_or(0.0)
-                .round() as i64;
-            let incoming_fee_int = data["fee"].as_f64().map(|f| f.round() as i64);
-            let incoming_net_int = data["net_amount"].as_f64().map(|n| n.round() as i64);
 
             let exact_payment_match = (incoming_amount - expected_payment_amount).abs() <= 1;
-            pass_through_fee_match = !exact_payment_match
-                && incoming_fee_int.is_some_and(|f| f >= 0)
-                && incoming_net_int.is_some_and(|n| (n - expected_invoice_amount).abs() <= 1)
-                && (incoming_amount - (incoming_net_int.unwrap_or(0) + incoming_fee_int.unwrap_or(0)))
-                    .abs()
-                    <= 1;
+            pass_through_fee_match = matches_pass_through_fee(&payment, &invoice, data);
 
             if !exact_payment_match && !pass_through_fee_match {
                 let err_msg = format!(
@@ -576,100 +933,9 @@ pub async fn settle_webhook(
             return Ok((200, json!({ "received": true, "status": "duplicate_ignored" })));
         }
 
-        let was_expired = payment.status == PaymentStatus::Expired;
-        let now = laravel::now().timestamp();
-        let settled_gross = if pass_through_fee_match
-            && let Some(paid_amt) = data["amount"].as_f64()
-        {
-            Decimal::from(paid_amt.round() as i64)
-        } else {
-            payment.amount.clone()
-        };
-        let fee = data["fee"]
-            .as_f64()
-            .map(|f| Decimal::from(f.round() as i64))
-            .unwrap_or_else(|| payment.gateway_fee.clone());
-        let net = data["net_amount"]
-            .as_f64()
-            .map(|f| Decimal::from(f.round() as i64))
-            .unwrap_or_else(|| settled_gross.clone() - fee.clone());
-        let paid_at_ts = data["paid_at"]
-            .as_str()
-            .and_then(|s| s.parse::<Timestamp>().ok())
-            .unwrap_or(now);
-        let settled_at_ts = data["settled_at"]
-            .as_str()
-            .and_then(|s| s.parse::<Timestamp>().ok())
-            .unwrap_or(now);
-
-        update!(payment {
-            amount: settled_gross,
-            status: PaymentStatus::Paid,
-            gateway_fee: fee,
-            net_amount: net,
-            paid_at: Some(paid_at_ts),
-            settled_at: Some(settled_at_ts),
-        })
-        .await?;
-
-        update!(invoice {
-            status: InvoiceStatus::Paid,
-            paid_at: Some(now),
-        })
-        .await?;
-
-        // Cancel sibling pending attempts on this invoice
-        let siblings = Payment::query()
-            .filter(
-                Payment::invoice_id.eq(invoice.id)
-                    & Payment::status.eq(PaymentStatus::Pending)
-                    & Payment::id.ne(payment.id),
-            )
-            .get()
-            .await?;
-        for mut sib in siblings {
-            let _ = update!(sib {
-                status: PaymentStatus::Cancelled,
-            })
-            .await;
-        }
-
-        let mut sub = Subscription::find_or_fail(invoice.subscription_id).await?;
-        let next_billing = billing::add_days(invoice.billing_period_end, 1);
-        let resolved_next = if sub.next_billing_date > next_billing {
-            sub.next_billing_date
-        } else {
-            next_billing
-        };
-
-        if matches!(
-            sub.status,
-            SubscriptionStatus::Isolated | SubscriptionStatus::PendingInstallation
-        ) {
-            let activated = sub.activated_at.unwrap_or(now);
-            update!(sub {
-                status: SubscriptionStatus::Active,
-                activated_at: Some(activated),
-                isolated_at: None::<Timestamp>,
-                next_billing_date: resolved_next,
-                mikrotik_sync_status: "pending",
-                mikrotik_pending_action: Some("restore".to_string()),
-                mikrotik_pending_invoice_id: Some(invoice.id),
-                mikrotik_pending_notify: true,
-            })
-            .await?;
-            let _ = laravel::queue::dispatch(crate::jobs::MikrotikProvisioningJob {
-                subscription_id: sub.id,
-                action: "restore".to_string(),
-                triggered_by: "webhook_paid".to_string(),
-            })
-            .await;
-        } else {
-            update!(sub {
-                next_billing_date: resolved_next,
-            })
-            .await?;
-        }
+        let was_expired =
+            apply_sumopod_settlement(&mut payment, &mut invoice, data, pass_through_fee_match)
+                .await?;
 
         let final_status = if was_expired {
             "late_settled"
@@ -692,36 +958,16 @@ pub async fn settle_webhook(
         )
         .await?;
 
-        crate::services::telegram::notify_payment_received(&payment).await;
-
-        if let Ok(settings) = CompanySetting::current().await
-            && settings
-                .wa_gateway_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty())
-            && let Ok(Some(customer)) = Customer::find(invoice.customer_id).await
-        {
-            let _ = crate::services::gowa::send_template_notification(
-                &customer,
-                "payment_receipt",
-                Some(&invoice),
-            )
-            .await;
-        }
-
         return Ok((200, json!({ "received": true, "status": final_status })));
     }
 
-    if matches!(event_type.as_str(), "payment.failed" | "payment.expired") {
+    if let Some(target @ (PaymentStatus::Cancelled | PaymentStatus::Expired | PaymentStatus::Failed)) =
+        resolved_status
+    {
         if let Some(mut payment) =
             find_sumopod_payment(external_ref.as_deref(), order_id.as_deref()).await?
             && payment.status == PaymentStatus::Pending
         {
-            let target = if event_type == "payment.expired" {
-                PaymentStatus::Expired
-            } else {
-                PaymentStatus::Failed
-            };
             update!(payment { status: target }).await?;
         }
 
@@ -765,23 +1011,40 @@ async fn find_sumopod_payment(
     external_ref: Option<&str>,
     order_id: Option<&str>,
 ) -> laravel::Result<Option<Payment>> {
-    let base = Payment::gateway.eq("sumopod_qris");
     match (external_ref, order_id) {
         (Some(ext), Some(code)) => {
+            if let Some(exact) = Payment::query()
+                .filter(
+                    Payment::gateway.eq("sumopod_qris")
+                        & Payment::external_reference.eq(ext)
+                        & Payment::payment_code.eq(code),
+                )
+                .first()
+                .await?
+            {
+                return Ok(Some(exact));
+            }
+            if let Some(by_ext) = Payment::query()
+                .filter(Payment::gateway.eq("sumopod_qris") & Payment::external_reference.eq(ext))
+                .first()
+                .await?
+            {
+                return Ok(Some(by_ext));
+            }
             Payment::query()
-                .filter(base & Payment::external_reference.eq(ext) & Payment::payment_code.eq(code))
+                .filter(Payment::gateway.eq("sumopod_qris") & Payment::payment_code.eq(code))
                 .first()
                 .await
         }
         (Some(ext), None) => {
             Payment::query()
-                .filter(base & Payment::external_reference.eq(ext))
+                .filter(Payment::gateway.eq("sumopod_qris") & Payment::external_reference.eq(ext))
                 .first()
                 .await
         }
         (None, Some(code)) => {
             Payment::query()
-                .filter(base & Payment::payment_code.eq(code))
+                .filter(Payment::gateway.eq("sumopod_qris") & Payment::payment_code.eq(code))
                 .first()
                 .await
         }

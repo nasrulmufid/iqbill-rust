@@ -30,6 +30,8 @@ struct InvoiceRow {
     billing_period_end: String,
     total_amount: String,
     status: InvoiceStatus,
+    latest_payment_status: Option<PaymentStatus>,
+    payment_attempt_count: i32,
     due_date: String,
     paid_at: Option<String>,
     smart_payment_url: String,
@@ -54,6 +56,13 @@ pub async fn index(Query(filters): Query<InvoiceFilters>) -> laravel::Result<Pag
         .into_iter()
         .map(|p| (p.id, p))
         .collect();
+
+    let mut latest_payments: HashMap<i64, PaymentStatus> = HashMap::new();
+    for payment in Payment::query().order_by(Payment::id.desc()).get().await? {
+        latest_payments
+            .entry(payment.invoice_id)
+            .or_insert(payment.status);
+    }
 
     let mut invoices = Invoice::query().order_by(Invoice::id.desc()).get().await?;
 
@@ -95,6 +104,7 @@ pub async fn index(Query(filters): Query<InvoiceFilters>) -> laravel::Result<Pag
                 .and_then(|s| packages.get(&s.package_id))
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "-".to_string());
+            let latest_payment_status = latest_payments.get(&inv.id).copied();
 
             InvoiceRow {
                 id: inv.id,
@@ -109,6 +119,8 @@ pub async fn index(Query(filters): Query<InvoiceFilters>) -> laravel::Result<Pag
                 billing_period_end: inv.billing_period_end.to_string(),
                 total_amount: inv.total_amount.to_string(),
                 status: inv.status,
+                latest_payment_status,
+                payment_attempt_count: inv.payment_attempt_count,
                 due_date: inv.due_date.to_string(),
                 paid_at: inv.paid_at.map(|t| t.to_string()),
                 smart_payment_url: format!("{app_url}/bayar/{}", inv.public_token),

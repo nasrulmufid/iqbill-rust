@@ -26,6 +26,7 @@ pub async fn store(
             Ok(Json(json!({
                 "payment_code": payment.payment_code,
                 "amount": amount,
+                "status": payment.status,
                 "qris_string": payment.qris_string,
                 "payment_url": payment.payment_url,
                 "qris_expires_at": payment.qris_expires_at.map(|t| t.to_string()),

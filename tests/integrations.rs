@@ -221,13 +221,28 @@ async fn sumopod_checkout_session_creation_and_public_bayar_redirect(
     );
     assert_eq!(pay.external_reference.as_deref(), Some("sp_live_1001"));
 
-    // Public /bayar/{token} reuses existing active session and redirects to Sumopod checkout URL
+    // Public /bayar/{token} verifies existing active session and redirects without creating a duplicate session
     app.get(format!("/bayar/{}", invoice.public_token))
         .await
         .assert_redirect_to("https://checkout.sumopod.test/sp_live_1001");
 
-    // No duplicate API call made
-    http.assert_sent_count(1);
+    let post_count = http
+        .sent()
+        .iter()
+        .filter(|req| req.method() == laravel::http::Method::POST)
+        .count();
+    assert_eq!(post_count, 1);
+    http.assert_sent(|req| {
+        req.method() == laravel::http::Method::GET
+            && req.url() == "https://sandbox.sumopod.test/v1/payments/sp_live_1001"
+    });
+    assert_eq!(
+        Payment::query()
+            .filter(Payment::invoice_id.eq(invoice.id))
+            .count()
+            .await?,
+        1
+    );
 
     Ok(())
 }
@@ -808,6 +823,330 @@ async fn sumopod_webhook_settles_pass_through_qris_fee_and_retries_failed_svix_i
 
     let active_sub = Subscription::find_or_fail(sub.id).await?;
     assert_eq!(active_sub.status, SubscriptionStatus::Active);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sumopod_webhook_payment_cancelled_updates_attempt_and_smart_pay_creates_fresh_link(
+    app: Application,
+) -> laravel::Result<()> {
+    let raw_secret = BASE64.encode(b"cancel-webhook-secret-key-32byte");
+    let whsec = format!("whsec_{raw_secret}");
+
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        sumopod_environment: "sandbox",
+        sumopod_sandbox_base_url: Some("https://sandbox.sumopod.test/v1/payments".to_string()),
+        sumopod_api_key_encrypted: Some("sk_test_cancel_1"),
+        sumopod_webhook_verification_mode: "signature",
+        sumopod_signing_secret_encrypted: Some(whsec),
+    })
+    .await?;
+
+    let customer = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+    let sub = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+    })
+    .await?;
+    let mut invoice = billing::issue_invoice_for_subscription(&sub)
+        .await?
+        .expect("invoice");
+    update!(invoice {
+        payment_attempt_count: 1,
+    })
+    .await?;
+
+    let attempt1 = create!(Payment {
+        invoice_id: invoice.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", invoice.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("sp_cancel_01".to_string()),
+        amount: invoice.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: invoice.total_amount.clone(),
+        status: PaymentStatus::Pending,
+        payment_url: Some("https://checkout.sumopod.test/sp_cancel_01".to_string()),
+    })
+    .await?;
+
+    // 1. Sumopod sends payment.cancelled webhook
+    let payload = json!({
+        "event_type": "payment.cancelled",
+        "data": {
+            "payment_id": "sp_cancel_01",
+            "order_id": attempt1.payment_code,
+            "status": "cancelled"
+        }
+    })
+    .to_string();
+    let ts = laravel::now().timestamp().as_second();
+    let sig = sign_svix(&raw_secret, "msg_cancel_1", ts, &payload);
+
+    app.post("/api/webhooks/sumopod")
+        .header("svix-id", "msg_cancel_1")
+        .header("svix-timestamp", ts.to_string())
+        .header("svix-signature", &sig)
+        .header("content-type", "application/json")
+        .body(payload)
+        .await
+        .assert_ok()
+        .assert_json_path("status", "processed");
+
+    let reloaded_attempt1 = Payment::find_or_fail(attempt1.id).await?;
+    assert_eq!(reloaded_attempt1.status, PaymentStatus::Cancelled);
+
+    // Invoice stays payable (Unpaid) so customer can pay with a fresh link
+    let reloaded_inv = Invoice::find_or_fail(invoice.id).await?;
+    assert_eq!(reloaded_inv.status, InvoiceStatus::Unpaid);
+
+    // 2. Re-opening Smart Pay Link automatically creates Attempt #2 with fresh Sumopod URL
+    let http = client::fake().with(
+        "sandbox.sumopod.test/*",
+        json!({
+            "payment_id": "sp_fresh_02",
+            "payment_link_url": "https://checkout.sumopod.test/sp_fresh_02",
+            "payment_code": "00020101021226660014ID.CO.QRIS.FRESH",
+            "fee": 1000,
+            "net_amount": 149000
+        }),
+    );
+
+    app.get(format!("/bayar/{}", invoice.public_token))
+        .await
+        .assert_redirect_to("https://checkout.sumopod.test/sp_fresh_02");
+
+    http.assert_sent(|req| {
+        req.method() == laravel::http::Method::POST
+            && req.url() == "https://sandbox.sumopod.test/v1/payments"
+            && req.data()["cancel_return_url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with(&format!("/bayar/{}?cancelled=1", invoice.public_token)))
+    });
+
+    let attempts = Payment::query()
+        .filter(Payment::invoice_id.eq(invoice.id))
+        .order_by(Payment::attempt_number.asc())
+        .get()
+        .await?;
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, PaymentStatus::Cancelled);
+    assert_eq!(attempts[1].attempt_number, 2);
+    assert_eq!(attempts[1].status, PaymentStatus::Pending);
+    assert_eq!(
+        attempts[1].payment_url.as_deref(),
+        Some("https://checkout.sumopod.test/sp_fresh_02")
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sumopod_smart_pay_syncs_cancelled_and_settled_sessions_without_webhook(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        sumopod_environment: "sandbox",
+        sumopod_sandbox_base_url: Some("https://sandbox.sumopod.test/v1/payments".to_string()),
+        sumopod_api_key_encrypted: Some("sk_test_sync_2"),
+    })
+    .await?;
+
+    let customer = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+    let sub = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+    })
+    .await?;
+    let mut invoice = billing::issue_invoice_for_subscription(&sub)
+        .await?
+        .expect("invoice");
+    update!(invoice {
+        payment_attempt_count: 1,
+    })
+    .await?;
+
+    // Attempt #1 is still Pending in IQ Bill because webhook never arrived after cancel in Sumopod dashboard
+    let attempt1 = create!(Payment {
+        invoice_id: invoice.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", invoice.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("sp_dead_01".to_string()),
+        amount: invoice.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: invoice.total_amount.clone(),
+        status: PaymentStatus::Pending,
+        payment_url: Some("https://checkout.sumopod.test/sp_dead_01".to_string()),
+    })
+    .await?;
+
+    // Live GET /payments/sp_dead_* reports cancelled, POST /payments creates fresh sp_live_02
+    let _http = client::fake().with(
+        "sandbox.sumopod.test/*",
+        |req: &laravel::http::client::Request| {
+            if req.method() == laravel::http::Method::GET
+                && (req.url().ends_with("/sp_dead_01") || req.url().ends_with("/sp_dead_02"))
+            {
+                return client::response().json(json!({
+                    "payment_id": "sp_dead",
+                    "status": "cancelled"
+                }));
+            }
+            if req.method() == laravel::http::Method::POST {
+                return client::response().json(json!({
+                    "payment_id": "sp_live_02",
+                    "payment_link_url": "https://checkout.sumopod.test/sp_live_02",
+                    "payment_code": "00020101021226660014ID.CO.QRIS.2",
+                    "fee": 1000,
+                    "net_amount": 149000
+                }));
+            }
+            client::response().json(json!({
+                "payment_id": "sp_live_02",
+                "status": "completed",
+                "amount": 150000,
+                "fee": 1000,
+                "net_amount": 149000
+            }))
+        },
+    );
+
+    // 1. Opening Smart Pay Link detects sp_dead_01 is cancelled, marks it Cancelled, and redirects to fresh sp_live_02
+    app.get(format!("/bayar/{}", invoice.public_token))
+        .await
+        .assert_redirect_to("https://checkout.sumopod.test/sp_live_02");
+
+    let attempt1_after = Payment::find_or_fail(attempt1.id).await?;
+    assert_eq!(attempt1_after.status, PaymentStatus::Cancelled);
+
+    // 2. When Sumopod later reports sp_live_02 as completed on GET, opening Smart Pay Link settles invoice and renders PaymentPaid
+    app.get(format!("/bayar/{}", invoice.public_token))
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Public/PaymentPaid");
+
+    let settled_inv = Invoice::find_or_fail(invoice.id).await?;
+    assert_eq!(settled_inv.status, InvoiceStatus::Paid);
+
+    // 3. Also test cancel_return_url (?cancelled=1) avoids redirect loop on a second unpaid invoice
+    let sub2 = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+    })
+    .await?;
+    let inv2 = billing::issue_invoice_for_subscription(&sub2)
+        .await?
+        .expect("invoice 2");
+    let inv2_attempt1 = create!(Payment {
+        invoice_id: inv2.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", inv2.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("sp_dead_02".to_string()),
+        amount: inv2.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: inv2.total_amount.clone(),
+        status: PaymentStatus::Pending,
+        payment_url: Some("https://checkout.sumopod.test/sp_dead_02".to_string()),
+    })
+    .await?;
+
+    app.get(format!("/bayar/{}?cancelled=1", inv2.public_token))
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Public/PaymentFallback")
+        .equals(
+            "retry_url",
+            format!("/bayar/{}?new_session=1", inv2.public_token),
+        );
+
+    let inv2_attempt1_after = Payment::find_or_fail(inv2_attempt1.id).await?;
+    assert_eq!(inv2_attempt1_after.status, PaymentStatus::Cancelled);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn admin_invoice_sync_payment_updates_cancelled_attempt_and_shows_qris_status(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        sumopod_environment: "sandbox",
+        sumopod_sandbox_base_url: Some("https://sandbox.sumopod.test/v1/payments".to_string()),
+        sumopod_api_key_encrypted: Some("sk_test_admin_sync"),
+    })
+    .await?;
+
+    let admin = User::factory().super_admin().create().await?;
+    let customer = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+    let sub = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+    })
+    .await?;
+    let mut invoice = billing::issue_invoice_for_subscription(&sub)
+        .await?
+        .expect("invoice");
+    update!(invoice {
+        payment_attempt_count: 1,
+    })
+    .await?;
+
+    let payment = create!(Payment {
+        invoice_id: invoice.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", invoice.invoice_number),
+        gateway: "sumopod_qris",
+        external_reference: Some("sp_admin_cancel_1".to_string()),
+        amount: invoice.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: invoice.total_amount.clone(),
+        status: PaymentStatus::Pending,
+        payment_url: Some("https://checkout.sumopod.test/sp_admin_cancel_1".to_string()),
+    })
+    .await?;
+
+    let _http = client::fake().with(
+        "sandbox.sumopod.test/v1/payments/sp_admin_cancel_1",
+        json!({
+            "payment_id": "sp_admin_cancel_1",
+            "status": "cancelled"
+        }),
+    );
+
+    app.post(format!("/admin/invoices/{}/sync-payment", invoice.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+
+    let updated_payment = Payment::find_or_fail(payment.id).await?;
+    assert_eq!(updated_payment.status, PaymentStatus::Cancelled);
+
+    app.get("/admin/invoices")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Invoices/Index")
+        .equals("invoices.0.status", "unpaid")
+        .equals("invoices.0.latest_payment_status", "cancelled");
 
     Ok(())
 }

@@ -6,6 +6,7 @@ pub mod customers;
 pub mod dashboard;
 pub mod finance;
 pub mod invoice_manual_payments;
+pub mod invoice_payment_syncs;
 pub mod invoices;
 pub mod mikrotik_actions;
 pub mod mikrotik_backups;

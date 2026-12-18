@@ -17,9 +17,19 @@ type Props = {
         company_address: string | null;
     };
     error_message: string;
+    retry_url?: string | null;
+    retry_label?: string | null;
 };
 
-export default function PaymentFallback({ invoice, masked_name, package_name, company, error_message }: Props) {
+export default function PaymentFallback({
+    invoice,
+    masked_name,
+    package_name,
+    company,
+    error_message,
+    retry_url,
+    retry_label,
+}: Props) {
     return (
         <>
             <Head title={`Pay ${invoice.invoice_number} — ${company.company_name}`} />
@@ -80,13 +90,22 @@ export default function PaymentFallback({ invoice, masked_name, package_name, co
                     )}
 
                     <div className="flex flex-col gap-2">
-                        <button
-                            type="button"
-                            onClick={() => window.location.reload()}
-                            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2.5 text-xs font-semibold text-white shadow-xs cursor-pointer"
-                        >
-                            Retry Connection
-                        </button>
+                        {retry_url ? (
+                            <a
+                                href={retry_url}
+                                className="block w-full text-center rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2.5 text-xs font-semibold text-white shadow-xs"
+                            >
+                                {retry_label ?? 'Retry Connection'}
+                            </a>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={() => window.location.reload()}
+                                className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2.5 text-xs font-semibold text-white shadow-xs cursor-pointer"
+                            >
+                                {retry_label ?? 'Retry Connection'}
+                            </button>
+                        )}
                         <Link
                             href="/login"
                             className="block w-full text-center rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-4 py-2 text-xs font-medium text-slate-700"

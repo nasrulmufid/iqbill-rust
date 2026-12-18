@@ -16,6 +16,8 @@ type InvoiceRow = {
     billing_period_end: string;
     total_amount: string;
     status: string;
+    latest_payment_status: string | null;
+    payment_attempt_count: number;
     due_date: string;
     paid_at: string | null;
     smart_payment_url: string;
@@ -131,7 +133,15 @@ export default function InvoicesIndex({ invoices, pagination, status: initialSta
                                             {inv.due_date}
                                         </td>
                                         <td className="px-6 py-3.5">
-                                            <StatusBadge status={inv.status} />
+                                            <div className="flex flex-col items-start gap-1">
+                                                <StatusBadge status={inv.status} />
+                                                {inv.status !== 'paid' && inv.latest_payment_status && (
+                                                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500">
+                                                        <span>QRIS:</span>
+                                                        <StatusBadge status={inv.latest_payment_status} />
+                                                    </span>
+                                                )}
+                                            </div>
                                         </td>
                                         <td className="px-6 py-3.5">
                                             <button

@@ -77,6 +77,10 @@ pub fn routes(route: &mut Router) {
             route.get("/dashboard", admin::dashboard::show);
             route.get("/invoices", admin::invoices::index);
             route.get("/invoices/{invoice}", admin::invoices::show);
+            route.post(
+                "/invoices/{invoice}/sync-payment",
+                admin::invoice_payment_syncs::store,
+            );
             route.get("/webhooks", admin::webhooks::index);
             route.get("/monitoring", admin::monitoring::index);
             route.post("/monitoring/ping-worker", admin::monitoring::ping_worker);

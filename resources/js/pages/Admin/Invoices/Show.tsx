@@ -54,10 +54,10 @@ type Props = {
 
 export default function InvoiceShow({ invoice, customer, subscription, payments }: Props) {
     const { auth } = usePage<SharedProps>().props;
-    const canMarkPaid =
-        (auth.user?.role === 'super_admin' || auth.user?.role === 'finance') &&
-        invoice.status !== 'paid' &&
-        invoice.status !== 'cancelled';
+    const isPayable = invoice.status !== 'paid' && invoice.status !== 'cancelled';
+    const canMarkPaid = (auth.user?.role === 'super_admin' || auth.user?.role === 'finance') && isPayable;
+    const hasPendingSumopod = isPayable && payments.some((p) => p.gateway === 'sumopod_qris' && p.status === 'pending');
+    const latestAttempt = payments.length > 0 ? payments[payments.length - 1] : null;
 
     const handleManualPayment = () => {
         if (
@@ -69,12 +69,16 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
         }
     };
 
+    const handleSyncPayment = () => {
+        router.post(`/admin/invoices/${invoice.id}/sync-payment`);
+    };
+
     return (
         <AppLayout
             title={invoice.invoice_number}
             subtitle={`Billing Period: ${invoice.billing_period_start} → ${invoice.billing_period_end}`}
             actions={
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                     <Link
                         href="/admin/invoices"
                         className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700"
@@ -92,6 +96,15 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                     >
                         Copy Smart Pay Link
                     </button>
+                    {hasPendingSumopod && (
+                        <button
+                            type="button"
+                            onClick={handleSyncPayment}
+                            className="rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-xs font-semibold text-amber-800 cursor-pointer"
+                        >
+                            Sync Sumopod Status
+                        </button>
+                    )}
                     {canMarkPaid && (
                         <button
                             type="button"
@@ -172,8 +185,18 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
             </div>
 
             <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-200">
+                <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-sm font-semibold text-slate-900">Payment Attempts</h2>
+                    {isPayable &&
+                        latestAttempt &&
+                        (latestAttempt.status === 'cancelled' ||
+                            latestAttempt.status === 'expired' ||
+                            latestAttempt.status === 'failed') && (
+                            <p className="text-xs text-slate-500">
+                                Latest gateway attempt was {latestAttempt.status}. Opening the Smart Pay Link will
+                                automatically generate a fresh QRIS session.
+                            </p>
+                        )}
                 </div>
                 <div className="overflow-x-auto">
                     <table className="min-w-full divide-y divide-slate-200 text-sm">
