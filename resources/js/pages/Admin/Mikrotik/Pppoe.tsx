@@ -24,6 +24,7 @@ type SecretInfo = {
     id: string;
     name: string;
     profile: string;
+    remote_address: string;
     disabled: boolean;
     comment: string;
 };
@@ -403,6 +404,7 @@ export default function MikrotikPppoe({
                                         <tr>
                                             <th className="px-5 py-3">Username</th>
                                             <th className="px-5 py-3">Profile</th>
+                                            <th className="px-5 py-3">Remote Address</th>
                                             <th className="px-5 py-3">Comment</th>
                                             <th className="px-5 py-3">Status</th>
                                             <th className="px-5 py-3 text-right">Actions</th>
@@ -416,6 +418,11 @@ export default function MikrotikPppoe({
                                                 </td>
                                                 <td className="px-5 py-3 font-mono text-xs text-slate-700">
                                                     {sec.profile}
+                                                </td>
+                                                <td className="px-5 py-3 font-mono text-xs text-indigo-700">
+                                                    {sec.remote_address || (
+                                                        <span className="text-slate-400 italic">Dynamic</span>
+                                                    )}
                                                 </td>
                                                 <td className="px-5 py-3 text-xs text-slate-500">
                                                     {sec.comment || '-'}

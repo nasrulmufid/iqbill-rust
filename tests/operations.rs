@@ -827,3 +827,198 @@ async fn pppoe_static_ip_validation_checks_availability_and_blocks_duplicates(
     Ok(())
 }
 
+#[laravel::test]
+async fn customer_detail_shows_pppoe_ip_and_mikrotik_ip_sync_pulls_manual_remote_address(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::services::mikrotik;
+    use laravel::http::client;
+
+    let noc = User::factory().noc().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = create!(MikrotikRouter::factory() {
+        name: "NAS-IP-SYNC",
+        ros_version_type: "v7",
+        host: "10.88.0.1",
+        rest_port: 443,
+        use_ssl: true,
+        is_active: true,
+    })
+    .await?;
+
+    let cust_manual = create!(Customer::factory() {
+        customer_code: "IQ20260101",
+        full_name: "Manual IP User",
+    })
+    .await?;
+    let cust_bulk = create!(Customer::factory() {
+        customer_code: "IQ20260102",
+        full_name: "Bulk Sync User",
+    })
+    .await?;
+    let cust_conflict = create!(Customer::factory() {
+        customer_code: "IQ20260103",
+        full_name: "Conflict User",
+    })
+    .await?;
+    let cust_auto = create!(Customer::factory() {
+        customer_code: "IQ20260104",
+        full_name: "Auto Usage Sync User",
+    })
+    .await?;
+
+    let sub_manual = create!(Subscription::factory() {
+        customer_id: cust_manual.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "manual.user",
+        static_ip_address: None::<String>,
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    let sub_bulk = create!(Subscription::factory() {
+        customer_id: cust_bulk.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "bulk.user",
+        static_ip_address: None::<String>,
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    let sub_conflict = create!(Subscription::factory() {
+        customer_id: cust_conflict.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "conflict.user",
+        static_ip_address: None::<String>,
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    let sub_auto = create!(Subscription::factory() {
+        customer_id: cust_auto.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "auto.user",
+        static_ip_address: None::<String>,
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    // 1. Single subscription IP sync pulls remote-address from MikroTik /ppp/secret?name=...
+    {
+        let _http = client::fake().with(
+            "*10.88.0.1*/rest/ppp/secret?name=manual.user",
+            json!([{
+                ".id": "*1",
+                "name": "manual.user",
+                "profile": "default",
+                "remote-address": "172.2.1.40",
+                "disabled": "false"
+            }]),
+        );
+
+        app.post(format!("/admin/subscriptions/{}/sync-ip", sub_manual.id))
+            .acting_as(&noc)
+            .await
+            .assert_redirect();
+    }
+
+    let reloaded_manual = Subscription::find_or_fail(sub_manual.id).await?;
+    assert_eq!(
+        reloaded_manual.static_ip_address.as_deref(),
+        Some("172.2.1.40")
+    );
+
+    // 2. Router-wide Sync IP pulls bulk.user, skips conflict.user (duplicate of manual.user)
+    {
+        let _http = client::fake()
+            .with("*10.88.0.1*/rest/ppp/active", json!([]))
+            .with(
+                "*10.88.0.1*/rest/ppp/secret",
+                json!([
+                    {
+                        ".id": "*1",
+                        "name": "manual.user",
+                        "profile": "default",
+                        "remote-address": "172.2.1.40",
+                        "disabled": "false"
+                    },
+                    {
+                        ".id": "*2",
+                        "name": "bulk.user",
+                        "profile": "default",
+                        "remote-address": "172.2.1.41",
+                        "disabled": "false"
+                    },
+                    {
+                        ".id": "*3",
+                        "name": "conflict.user",
+                        "profile": "default",
+                        "remote-address": "172.2.1.40",
+                        "disabled": "false"
+                    }
+                ]),
+            );
+
+        app.post(format!("/admin/mikrotik/{}/sync-ips", router.id))
+            .acting_as(&noc)
+            .await
+            .assert_redirect();
+    }
+
+    let reloaded_bulk = Subscription::find_or_fail(sub_bulk.id).await?;
+    assert_eq!(reloaded_bulk.static_ip_address.as_deref(), Some("172.2.1.41"));
+
+    let reloaded_conflict = Subscription::find_or_fail(sub_conflict.id).await?;
+    assert_eq!(reloaded_conflict.static_ip_address, None);
+
+    // 3. Scheduled sync_pppoe_usage auto-backfills empty static_ip_address & records connected IP
+    {
+        let _http = client::fake()
+            .with("*10.88.0.1*/rest/interface", json!([]))
+            .with(
+                "*10.88.0.1*/rest/ppp/active",
+                json!([{
+                    ".id": "*A1",
+                    "name": "auto.user",
+                    "address": "172.2.1.42",
+                    "uptime": "1h20m",
+                    "caller-id": "AA:BB:CC:DD:EE:FF"
+                }]),
+            )
+            .with(
+                "*10.88.0.1*/rest/ppp/secret",
+                json!([{
+                    ".id": "*4",
+                    "name": "auto.user",
+                    "profile": "default",
+                    "remote-address": "172.2.1.42",
+                    "disabled": "false"
+                }]),
+            );
+
+        let (synced, errors) = mikrotik::sync_pppoe_usage().await?;
+        assert_eq!(synced, 1);
+        assert_eq!(errors, 0);
+    }
+
+    let reloaded_auto = Subscription::find_or_fail(sub_auto.id).await?;
+    assert_eq!(reloaded_auto.static_ip_address.as_deref(), Some("172.2.1.42"));
+
+    // 4. Customer Detail page exposes both static_ip_address and last_connected_ip
+    app.get(format!("/admin/customers/{}", cust_auto.id))
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Customers/Show")
+        .equals("subscriptions.0.static_ip_address", "172.2.1.42")
+        .equals("subscriptions.0.last_connected_ip", "172.2.1.42");
+
+    Ok(())
+}
+
+

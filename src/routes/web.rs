@@ -144,6 +144,10 @@ pub fn routes(route: &mut Router) {
                     admin::mikrotik_actions::sync_from_db,
                 );
                 route.post(
+                    "/mikrotik/{mikrotik_router}/sync-ips",
+                    admin::mikrotik_actions::sync_ips_from_mikrotik,
+                );
+                route.post(
                     "/mikrotik/{mikrotik_router}/setup-firewall",
                     admin::mikrotik_actions::setup_firewall,
                 );
@@ -195,6 +199,10 @@ pub fn routes(route: &mut Router) {
                 route.post(
                     "/subscriptions/{subscription}/provision",
                     admin::mikrotik_actions::provision_subscription,
+                );
+                route.post(
+                    "/subscriptions/{subscription}/sync-ip",
+                    admin::mikrotik_actions::sync_subscription_ip,
                 );
                 route.post(
                     "/subscriptions/{subscription}/reconcile",

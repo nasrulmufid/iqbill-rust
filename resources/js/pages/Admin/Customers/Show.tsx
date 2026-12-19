@@ -28,6 +28,8 @@ type PortalUserInfo = {
 type SubItem = {
     id: number;
     service_username: string;
+    static_ip_address: string | null;
+    last_connected_ip: string | null;
     package_name: string;
     router_name: string;
     status: string;
@@ -431,6 +433,27 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
                                                     </span>
                                                 </span>
                                                 <span>
+                                                    PPPoE IP:{' '}
+                                                    {sub.static_ip_address ? (
+                                                        <span className="inline-flex items-center rounded-md bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-800 ring-1 ring-sky-200">
+                                                            {sub.static_ip_address}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="font-mono text-slate-400 italic">
+                                                            Dynamic / Belum disinkronkan
+                                                        </span>
+                                                    )}
+                                                </span>
+                                                {sub.last_connected_ip &&
+                                                    sub.last_connected_ip !== sub.static_ip_address && (
+                                                        <span>
+                                                            Connected IP:{' '}
+                                                            <span className="inline-flex items-center rounded-md bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">
+                                                                {sub.last_connected_ip}
+                                                            </span>
+                                                        </span>
+                                                    )}
+                                                <span>
                                                     Active until:{' '}
                                                     <span className="font-mono font-semibold text-slate-900">
                                                         {sub.next_billing_date}
@@ -483,6 +506,13 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
                                                 className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 cursor-pointer"
                                             >
                                                 Receive Cash
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => router.post(`/admin/subscriptions/${sub.id}/sync-ip`)}
+                                                className="rounded-xl border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-100 cursor-pointer"
+                                            >
+                                                Tarik IP MikroTik
                                             </button>
                                             <button
                                                 type="button"

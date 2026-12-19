@@ -279,6 +279,16 @@ export default function SubscriptionsIndex({
                                                 <p className="font-mono text-xs text-indigo-600">
                                                     {sub.service_username}
                                                 </p>
+                                                <p className="font-mono text-[11px] text-slate-500">
+                                                    IP:{' '}
+                                                    {sub.static_ip_address ? (
+                                                        <span className="font-semibold text-slate-700">
+                                                            {sub.static_ip_address}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="italic text-slate-400">Dynamic</span>
+                                                    )}
+                                                </p>
                                             </td>
                                             <td className="px-5 py-3.5">
                                                 <p className="font-medium text-slate-800">{sub.package_name}</p>

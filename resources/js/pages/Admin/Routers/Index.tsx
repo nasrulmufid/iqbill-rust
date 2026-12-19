@@ -276,6 +276,19 @@ export default function RoutersIndex({ routers, pending_subscriptions = [] }: Pr
                                                             onClick={() =>
                                                                 runRouterAction(
                                                                     r,
+                                                                    'sync-ips',
+                                                                    `Tarik semua Remote Address (PPPoE IP) dari ${r.name} ke database IQBill?`,
+                                                                )
+                                                            }
+                                                            className="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-100 cursor-pointer"
+                                                        >
+                                                            Sync IP MikroTik &rarr; DB
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                                runRouterAction(
+                                                                    r,
                                                                     'setup-firewall',
                                                                     `Install default isolation firewall rules on ${r.name}?`,
                                                                 )

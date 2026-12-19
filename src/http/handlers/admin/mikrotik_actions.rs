@@ -138,6 +138,26 @@ pub async fn provision_subscription(
     Ok(Redirect::back())
 }
 
+pub async fn sync_ips_from_mikrotik(router: MikrotikRouter) -> laravel::Result<Redirect> {
+    let (ok, message) = mikrotik::sync_ips_from_mikrotik(&router).await?;
+    if ok {
+        inertia::flash("toast", message)?;
+    } else {
+        inertia::flash("error", message)?;
+    }
+    Ok(Redirect::back())
+}
+
+pub async fn sync_subscription_ip(mut subscription: Subscription) -> laravel::Result<Redirect> {
+    let (ok, message) = mikrotik::sync_subscription_ip_from_mikrotik(&mut subscription).await?;
+    if ok {
+        inertia::flash("toast", message)?;
+    } else {
+        inertia::flash("error", message)?;
+    }
+    Ok(Redirect::back())
+}
+
 pub async fn reconcile_subscription(mut subscription: Subscription) -> laravel::Result<Redirect> {
     let action = subscription
         .mikrotik_pending_action

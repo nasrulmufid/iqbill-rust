@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use crate::actions::billing::{self, RegisterCustomerInput};
 use crate::models::{
-    AuditLog, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, Subscription,
-    SubscriptionStatus, Ticket, User,
+    AuditLog, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, PppoeUsageLog,
+    Subscription, SubscriptionStatus, Ticket, User,
 };
 
 #[laravel::query]
@@ -226,6 +226,8 @@ pub async fn index(Query(filters): Query<CustomerFilters>) -> laravel::Result<Pa
 struct CustomerSubscriptionItem {
     id: i64,
     service_username: String,
+    static_ip_address: Option<String>,
+    last_connected_ip: Option<String>,
     package_name: String,
     router_name: String,
     status: SubscriptionStatus,
@@ -288,15 +290,28 @@ pub async fn show(customer: Customer) -> laravel::Result<Page> {
         .map(|r| (r.id, r))
         .collect();
 
-    let subscriptions: Vec<CustomerSubscriptionItem> = Subscription::query()
+    let raw_subscriptions = Subscription::query()
         .filter(Subscription::customer_id.eq(customer.id))
         .order_by(Subscription::id.desc())
         .get()
-        .await?
-        .into_iter()
-        .map(|s| CustomerSubscriptionItem {
+        .await?;
+
+    let mut subscriptions = Vec::with_capacity(raw_subscriptions.len());
+    for s in raw_subscriptions {
+        let last_connected_ip = PppoeUsageLog::query()
+            .filter(PppoeUsageLog::subscription_id.eq(s.id))
+            .order_by(PppoeUsageLog::id.desc())
+            .first()
+            .await?
+            .and_then(|log| log.address)
+            .map(|ip| ip.trim().to_string())
+            .filter(|ip| !ip.is_empty());
+
+        subscriptions.push(CustomerSubscriptionItem {
             id: s.id,
             service_username: s.service_username,
+            static_ip_address: s.static_ip_address,
+            last_connected_ip,
             package_name: packages_by_id
                 .get(&s.package_id)
                 .map(|p| p.name.clone())
@@ -311,8 +326,8 @@ pub async fn show(customer: Customer) -> laravel::Result<Page> {
             auto_isolate: s.auto_isolate,
             next_billing_date: s.next_billing_date.to_string(),
             mikrotik_sync_status: s.mikrotik_sync_status,
-        })
-        .collect();
+        });
+    }
 
     let invoices: Vec<CustomerInvoiceItem> = Invoice::query()
         .filter(Invoice::customer_id.eq(customer.id))

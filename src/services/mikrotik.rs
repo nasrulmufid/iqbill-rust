@@ -18,6 +18,7 @@ pub struct PppoeSecretInfo {
     pub id: String,
     pub name: String,
     pub profile: String,
+    pub remote_address: String,
     pub disabled: bool,
     pub comment: String,
 }
@@ -332,6 +333,7 @@ pub async fn list_pppoe(
                 id: r.get(".id").cloned().unwrap_or_default(),
                 name: r.get("name").cloned().unwrap_or_default(),
                 profile: r.get("profile").cloned().unwrap_or_default(),
+                remote_address: r.get("remote-address").cloned().unwrap_or_default(),
                 disabled: r.get("disabled").is_some_and(|v| v == "true"),
                 comment: r.get("comment").cloned().unwrap_or_default(),
             })
@@ -365,6 +367,7 @@ pub async fn list_pppoe(
                     id: r[".id"].as_str().unwrap_or("").to_string(),
                     name: r["name"].as_str().unwrap_or("").to_string(),
                     profile: r["profile"].as_str().unwrap_or("").to_string(),
+                    remote_address: r["remote-address"].as_str().unwrap_or("").to_string(),
                     disabled: r["disabled"].as_str().is_some_and(|v| v == "true")
                         || r["disabled"].as_bool().unwrap_or(false),
                     comment: r["comment"].as_str().unwrap_or("").to_string(),
@@ -791,12 +794,21 @@ pub async fn provision_subscription(
         ensure_profile_synced(&router, &package).await.map(|_| ())
     };
 
+    let mut discovered_remote_ip: Option<String> = None;
+
     let op_result: Result<String, String> = match profile_prep {
         Err(e) => Err(e),
         Ok(()) if router.ros_version_type == "v6" => {
             let query = format!("?name={}", subscription.service_username);
             match ros6_command(&router, &["/ppp/secret/print", &query]).await {
                 Ok(found) => {
+                    if desired_ip.is_none() {
+                        discovered_remote_ip = found
+                            .first()
+                            .and_then(|r| r.get("remote-address"))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
                     let pass_arg = format!("=password={}", subscription.service_password_encrypted.as_str());
                     let prof_arg = format!("=profile={target_profile}");
                     let dis_arg = format!("=disabled={disabled_val}");
@@ -858,9 +870,14 @@ pub async fn provision_subscription(
             .await;
             match secrets {
                 Ok(val) => {
-                    let existing_id = val
-                        .as_array()
-                        .and_then(|a| a.first())
+                    let first_item = val.as_array().and_then(|a| a.first());
+                    if desired_ip.is_none() {
+                        discovered_remote_ip = first_item
+                            .and_then(|item| item["remote-address"].as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                    let existing_id = first_item
                         .and_then(|item| item[".id"].as_str())
                         .map(str::to_string);
                     let mut obj = serde_json::Map::new();
@@ -909,6 +926,9 @@ pub async fn provision_subscription(
                 mikrotik_last_synced_at: Some(now),
             })
             .await?;
+            if let Some(remote_ip) = discovered_remote_ip.as_deref() {
+                let _ = try_sync_subscription_static_ip(subscription, Some(remote_ip), false).await;
+            }
             (true, m)
         }
         Err(e) => {
@@ -1025,13 +1045,209 @@ pub async fn setup_default_firewall(router: &mut MikrotikRouter) -> laravel::Res
     }
 }
 
+enum IpSyncOutcome {
+    Updated(String),
+    Unchanged,
+    KeptExisting,
+    Empty,
+    Invalid(String),
+    Conflict(String, billing::StaticIpConflict),
+}
+
+async fn try_sync_subscription_static_ip(
+    subscription: &mut Subscription,
+    remote_address: Option<&str>,
+    overwrite_existing: bool,
+) -> laravel::Result<IpSyncOutcome> {
+    let Some(raw) = remote_address.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(IpSyncOutcome::Empty);
+    };
+
+    let Ok(parsed) = raw.parse::<std::net::IpAddr>() else {
+        return Ok(IpSyncOutcome::Invalid(raw.to_string()));
+    };
+    let normalized = parsed.to_string();
+
+    let current = subscription
+        .static_ip_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if current == Some(normalized.as_str()) {
+        return Ok(IpSyncOutcome::Unchanged);
+    }
+    if current.is_some() && !overwrite_existing {
+        return Ok(IpSyncOutcome::KeptExisting);
+    }
+
+    if let Some(conflict) =
+        billing::find_static_ip_conflict(&normalized, Some(subscription.id)).await?
+    {
+        return Ok(IpSyncOutcome::Conflict(normalized, conflict));
+    }
+
+    update!((*subscription) {
+        static_ip_address: Some(normalized.clone()),
+    })
+    .await?;
+
+    Ok(IpSyncOutcome::Updated(normalized))
+}
+
+pub async fn sync_ips_from_mikrotik(router: &MikrotikRouter) -> laravel::Result<(bool, String)> {
+    let (_, secrets) = match list_pppoe(router).await {
+        Ok(data) => data,
+        Err(err) => {
+            return Ok((
+                false,
+                format!("Gagal membaca PPPoE secrets dari {}: {err}", router.name),
+            ));
+        }
+    };
+
+    let secret_ip_by_user: HashMap<String, String> = secrets
+        .into_iter()
+        .filter_map(|s| {
+            let name = s.name.trim().to_string();
+            let ip = s.remote_address.trim().to_string();
+            if name.is_empty() || ip.is_empty() {
+                None
+            } else {
+                Some((name, ip))
+            }
+        })
+        .collect();
+
+    let subs = Subscription::query()
+        .filter(Subscription::mikrotik_router_id.eq(router.id))
+        .filter(Subscription::status.ne(SubscriptionStatus::Terminated))
+        .order_by(Subscription::id.asc())
+        .get()
+        .await?;
+
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut conflicts = 0usize;
+
+    for mut sub in subs {
+        let remote_ip = secret_ip_by_user
+            .get(sub.service_username.trim())
+            .map(String::as_str);
+        match try_sync_subscription_static_ip(&mut sub, remote_ip, true).await? {
+            IpSyncOutcome::Updated(_) => updated += 1,
+            IpSyncOutcome::Unchanged | IpSyncOutcome::KeptExisting => unchanged += 1,
+            IpSyncOutcome::Empty | IpSyncOutcome::Invalid(_) => skipped_empty += 1,
+            IpSyncOutcome::Conflict(_, _) => conflicts += 1,
+        }
+    }
+
+    Ok((
+        true,
+        format!(
+            "Sync IP dari {}: {updated} diperbarui, {unchanged} sudah sesuai, {skipped_empty} dynamic/tanpa IP, {conflicts} bentrok dilewati.",
+            router.name
+        ),
+    ))
+}
+
+pub async fn sync_subscription_ip_from_mikrotik(
+    subscription: &mut Subscription,
+) -> laravel::Result<(bool, String)> {
+    let router = MikrotikRouter::find_or_fail(subscription.mikrotik_router_id).await?;
+    let secret_remote_ip: Result<Option<Option<String>>, String> =
+        if router.ros_version_type == "v6" {
+            let query = format!("?name={}", subscription.service_username);
+            ros6_command(&router, &["/ppp/secret/print", &query])
+                .await
+                .map(|rows| {
+                    rows.first().map(|r| {
+                        r.get("remote-address")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                })
+        } else {
+            ros7_get(
+                &router,
+                &format!(
+                    "/ppp/secret?name={}",
+                    encode_query_component(&subscription.service_username)
+                ),
+            )
+            .await
+            .map(|val| {
+                val.as_array().and_then(|arr| arr.first()).map(|item| {
+                    item["remote-address"]
+                        .as_str()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            })
+        };
+
+    match secret_remote_ip {
+        Err(err) => Ok((
+            false,
+            format!("Gagal membaca PPPoE secret dari {}: {err}", router.name),
+        )),
+        Ok(None) => Ok((
+            false,
+            format!(
+                "PPPoE secret '{}' tidak ditemukan di router {}.",
+                subscription.service_username, router.name
+            ),
+        )),
+        Ok(Some(remote_ip)) => {
+            match try_sync_subscription_static_ip(subscription, remote_ip.as_deref(), true).await? {
+                IpSyncOutcome::Updated(ip) => Ok((
+                    true,
+                    format!(
+                        "PPPoE IP {ip} berhasil disinkronkan dari router {}.",
+                        router.name
+                    ),
+                )),
+                IpSyncOutcome::Unchanged | IpSyncOutcome::KeptExisting => {
+                    let ip_display = subscription
+                        .static_ip_address
+                        .as_deref()
+                        .unwrap_or("-");
+                    Ok((
+                        true,
+                        format!("PPPoE IP sudah sesuai dengan MikroTik ({ip_display})."),
+                    ))
+                }
+                IpSyncOutcome::Empty => Ok((
+                    true,
+                    format!(
+                        "PPPoE secret '{}' di {} belum memiliki Remote Address (Dynamic IP).",
+                        subscription.service_username, router.name
+                    ),
+                )),
+                IpSyncOutcome::Invalid(raw) => Ok((
+                    false,
+                    format!("Remote Address '{raw}' di MikroTik bukan format IPv4/IPv6 yang valid."),
+                )),
+                IpSyncOutcome::Conflict(ip, conflict) => Ok((
+                    false,
+                    format!(
+                        "IP {ip} di MikroTik bentrok dengan {} ({}, PPPoE: {}).",
+                        conflict.customer_name, conflict.customer_code, conflict.service_username
+                    ),
+                )),
+            }
+        }
+    }
+}
+
 pub async fn sync_pppoe_usage() -> laravel::Result<(usize, usize)> {
     let routers = MikrotikRouter::query()
         .filter(MikrotikRouter::is_active.eq(true))
         .get()
         .await?;
     let subs = Subscription::all().await?;
-    let sub_by_user: HashMap<String, Subscription> = subs
+    let mut sub_by_user: HashMap<String, Subscription> = subs
         .into_iter()
         .map(|s| (s.service_username.clone(), s))
         .collect();
@@ -1065,7 +1281,21 @@ pub async fn sync_pppoe_usage() -> laravel::Result<(usize, usize)> {
         }
 
         match list_pppoe(&router).await {
-            Ok((sessions, _)) => {
+            Ok((sessions, secrets)) => {
+                for sec in secrets {
+                    if let Some(sub) = sub_by_user.get_mut(&sec.name)
+                        && sub.mikrotik_router_id == router.id
+                        && sub.status != SubscriptionStatus::Terminated
+                    {
+                        let _ = try_sync_subscription_static_ip(
+                            sub,
+                            Some(&sec.remote_address),
+                            false,
+                        )
+                        .await;
+                    }
+                }
+
                 for sess in sessions {
                     if let Some(sub) = sub_by_user.get(&sess.name) {
                         let iface_key = format!("<pppoe-{}>", sess.name);
