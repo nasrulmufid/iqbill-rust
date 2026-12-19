@@ -75,6 +75,7 @@ pub fn routes(route: &mut Router) {
         .middleware(ensure_roles(STAFF_ROLES))
         .group(|route| {
             route.get("/dashboard", admin::dashboard::show);
+            route.post("/scheduler/run", admin::scheduler_runs::store);
             route.get("/invoices", admin::invoices::index);
             route.get("/invoices/{invoice}", admin::invoices::show);
             route.post(

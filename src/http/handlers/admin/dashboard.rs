@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
+use laravel::auth::Authenticated;
 use laravel::inertia::{self, Page, props};
 use laravel::numeric::Decimal;
 use serde::Serialize;
 
 use crate::actions::billing;
+use crate::console;
 use crate::models::{
     Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, Payment, PaymentStatus,
-    Subscription, SubscriptionStatus, Ticket,
+    Subscription, SubscriptionStatus, Ticket, User, UserRole,
 };
 use crate::services::system_health;
 
@@ -67,7 +69,7 @@ fn last_12_months_jakarta() -> Vec<(String, String)> {
     out
 }
 
-pub async fn show() -> laravel::Result<Page> {
+pub async fn show(Authenticated(actor): Authenticated<User>) -> laravel::Result<Page> {
     let customers = Customer::all().await?;
     let total_customers = customers.len() as u64;
     let customer_map: HashMap<i64, (String, String)> = customers
@@ -113,21 +115,33 @@ pub async fn show() -> laravel::Result<Page> {
         .count()
         .await?;
 
+    let today = billing::today_jakarta();
     let all_invoices = Invoice::query().order_by(Invoice::id.desc()).get().await?;
     let mut unpaid_invoices = 0u64;
     let mut overdue_invoices = 0u64;
     let mut paid_invoices_count = 0u64;
     let mut unpaid_total = 0.0f64;
     let mut overdue_total = 0.0f64;
+    let mut due_reminders_today = 0usize;
     for inv in &all_invoices {
         match inv.status {
             InvoiceStatus::Unpaid => {
                 unpaid_invoices += 1;
                 unpaid_total += dec_to_f64(&inv.total_amount);
+                if console::billing::scheduled_reminder_template_for_due_date(inv.due_date, today)
+                    .is_some()
+                {
+                    due_reminders_today += 1;
+                }
             }
             InvoiceStatus::Overdue => {
                 overdue_invoices += 1;
                 overdue_total += dec_to_f64(&inv.total_amount);
+                if console::billing::scheduled_reminder_template_for_due_date(inv.due_date, today)
+                    .is_some()
+                {
+                    due_reminders_today += 1;
+                }
             }
             InvoiceStatus::Paid => {
                 paid_invoices_count += 1;
@@ -230,6 +244,13 @@ pub async fn show() -> laravel::Result<Page> {
         }),
     });
 
+    let manual_scheduler = serde_json::json!({
+        "can_run_network_tasks": matches!(actor.role, UserRole::SuperAdmin | UserRole::Noc),
+        "due_reminders_today": due_reminders_today,
+        "unpaid_and_overdue_total": unpaid_invoices + overdue_invoices,
+        "pending_sync_count": pending_sync_count,
+    });
+
     Ok(inertia::render(
         "Admin/Dashboard",
         props! {
@@ -257,6 +278,7 @@ pub async fn show() -> laravel::Result<Page> {
             monthly_new_customers,
             recent_invoices,
             automation,
+            manual_scheduler,
         },
     ))
 }

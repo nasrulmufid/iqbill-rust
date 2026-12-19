@@ -957,6 +957,25 @@ pub async fn send_template_notification(
         .first()
         .await?;
 
+    let template = match template {
+        Some(t) => Some(t),
+        None => {
+            let alias = match template_key {
+                "invoice_reminder_h3" => Some("reminder_h3"),
+                _ => None,
+            };
+            match alias {
+                Some(alt) => {
+                    NotificationTemplate::query()
+                        .filter(NotificationTemplate::key.eq(alt))
+                        .first()
+                        .await?
+                }
+                None => None,
+            }
+        }
+    };
+
     let raw_body = match template {
         Some(t) if !t.is_active => return Ok(false),
         Some(t) => t.body_template,
@@ -964,7 +983,16 @@ pub async fn send_template_notification(
             .iter()
             .find(|d| d.key == template_key)
             .map(|d| d.body_template.to_string())
-            .unwrap_or_else(|| "[{company_name}] Pemberitahuan untuk {customer_name}.".to_string()),
+            .unwrap_or_else(|| match template_key {
+                "invoice_reminder_h3" => NotificationTemplate::defaults()
+                    .iter()
+                    .find(|d| d.key == "reminder_h3")
+                    .map(|d| d.body_template.to_string())
+                    .unwrap_or_default(),
+                "invoice_due_today" => "[{company_name}] Halo {customer_name}, tagihan internet paket {package} ({no_invoice}) sebesar {amount} JATUH TEMPO HARI INI ({due_date}). Segera lakukan pembayaran via QRIS agar layanan tetap aktif: {payment_link}".to_string(),
+                "invoice_overdue" => "[{company_name}] PERHATIAN {customer_name}, tagihan internet paket {package} ({no_invoice}) sebesar {amount} telah melewati jatuh tempo ({due_date}). Segera lunasi agar layanan tidak terisolir: {payment_link}".to_string(),
+                _ => "[{company_name}] Pemberitahuan untuk {customer_name}.".to_string(),
+            }),
     };
 
     let sub = match invoice {

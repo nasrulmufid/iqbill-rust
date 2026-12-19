@@ -485,3 +485,174 @@ async fn super_admin_phpmyadmin_token_gate_and_reverse_proxy(
 
     Ok(())
 }
+
+#[laravel::test]
+async fn admin_dashboard_manual_scheduler_and_resend_reminders(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = User::factory().super_admin().create().await?;
+    let finance = User::factory().finance().create().await?;
+    let customer = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+
+    let today = billing::today_jakarta();
+    let sub = create!(Subscription::factory() {
+        customer: &customer,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        next_billing_date: billing::add_days(today, 3),
+    })
+    .await?;
+
+    // Unpaid H-3 (matches scheduled reminder)
+    let inv_h3 = create!(Invoice::factory() {
+        customer_id: customer.id,
+        subscription_id: sub.id,
+        billing_period_start: billing::add_days(today, 3),
+        due_date: billing::add_days(today, 3),
+        status: InvoiceStatus::Unpaid,
+    })
+    .await?;
+    // Unpaid H-5 (does NOT match daily schedule, but MUST be sent on resend_all_reminders)
+    let inv_h5 = create!(Invoice::factory() {
+        customer_id: customer.id,
+        subscription_id: sub.id,
+        billing_period_start: billing::add_days(today, 5),
+        due_date: billing::add_days(today, 5),
+        status: InvoiceStatus::Unpaid,
+    })
+    .await?;
+    // Overdue H+4 (does NOT match H+1 daily schedule, MUST be sent on resend_all_reminders)
+    let inv_old_overdue = create!(Invoice::factory() {
+        customer_id: customer.id,
+        subscription_id: sub.id,
+        billing_period_start: billing::add_days(today, -4),
+        due_date: billing::add_days(today, -4),
+        status: InvoiceStatus::Overdue,
+    })
+    .await?;
+    // Paid invoice (must NEVER receive reminders)
+    let _inv_paid = create!(Invoice::factory() {
+        customer_id: customer.id,
+        subscription_id: sub.id,
+        billing_period_start: billing::add_days(today, -34),
+        due_date: today,
+        status: InvoiceStatus::Paid,
+    })
+    .await?;
+
+    // 1. Dashboard exposes manual_scheduler counts & role capability
+    app.get("/admin/dashboard")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Dashboard")
+        .equals("manual_scheduler.can_run_network_tasks", true)
+        .equals("manual_scheduler.due_reminders_today", 1)
+        .equals("manual_scheduler.unpaid_and_overdue_total", 3);
+
+    app.get("/admin/dashboard")
+        .acting_as(&finance)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Dashboard")
+        .equals("manual_scheduler.can_run_network_tasks", false);
+
+    // 2. Manual trigger: scheduled reminders today -> only inv_h3 (reminder_h3)
+    {
+        let q = queue::fake();
+        app.post("/admin/scheduler/run")
+            .acting_as(&finance)
+            .json(json!({ "task": "send_reminders" }))
+            .await
+            .assert_redirect();
+
+        q.assert_pushed_times::<SendWhatsAppNotificationJob>(1);
+        q.assert_pushed_where::<SendWhatsAppNotificationJob>(|job| {
+            job.invoice_id == Some(inv_h3.id) && job.template_key == "reminder_h3"
+        });
+    }
+
+    // 3. Manual trigger: resend_all_reminders -> all 3 unpaid/overdue invoices with right templates
+    {
+        let q = queue::fake();
+        app.post("/admin/scheduler/run")
+            .acting_as(&admin)
+            .json(json!({ "task": "resend_all_reminders" }))
+            .await
+            .assert_redirect();
+
+        q.assert_pushed_times::<SendWhatsAppNotificationJob>(3);
+        q.assert_pushed_where::<SendWhatsAppNotificationJob>(|job| {
+            job.invoice_id == Some(inv_h3.id) && job.template_key == "reminder_h3"
+        });
+        q.assert_pushed_where::<SendWhatsAppNotificationJob>(|job| {
+            job.invoice_id == Some(inv_h5.id) && job.template_key == "reminder_h7"
+        });
+        q.assert_pushed_where::<SendWhatsAppNotificationJob>(|job| {
+            job.invoice_id == Some(inv_old_overdue.id) && job.template_key == "invoice_overdue"
+        });
+    }
+
+    // 4. Finance is forbidden from running network/isolation schedulers; SuperAdmin succeeds
+    app.post("/admin/scheduler/run")
+        .acting_as(&finance)
+        .json(json!({ "task": "isolate_overdue" }))
+        .await
+        .assert_forbidden();
+
+    {
+        let _q = queue::fake();
+        app.post("/admin/scheduler/run")
+            .acting_as(&admin)
+            .json(json!({ "task": "isolate_overdue" }))
+            .await
+            .assert_redirect();
+    }
+
+    // 5. Invalid task is rejected with 422
+    app.post("/admin/scheduler/run")
+        .acting_as(&admin)
+        .json(json!({ "task": "unknown_task" }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["task"]);
+
+    // 6. Audit logs record manual scheduler runs
+    let manual_runs = AuditLog::query()
+        .filter(AuditLog::action.eq("manual_scheduler_run"))
+        .count()
+        .await?;
+    assert_eq!(manual_runs, 3);
+
+    // 7. Reminder template fallback for invoice_overdue renders invoice number & payment link
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        wa_gateway_url: Some("https://gowa-reminder.test".to_string()),
+        wa_device_id: Some("dev-rem".to_string()),
+    })
+    .await?;
+
+    let http = client::fake().with(
+        "gowa-reminder.test/send/message",
+        json!({ "code": "SUCCESS", "message": "ok" }),
+    );
+    let sent = app::services::gowa::send_template_notification(
+        &customer,
+        "invoice_overdue",
+        Some(&inv_old_overdue),
+    )
+    .await?;
+    assert!(sent);
+    http.assert_sent(|req| {
+        let body = String::from_utf8_lossy(req.body()).to_string();
+        body.contains(&inv_old_overdue.invoice_number) && body.contains("/bayar/")
+    });
+
+    Ok(())
+}
+

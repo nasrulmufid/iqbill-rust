@@ -59,7 +59,21 @@ type DashboardProps = {
         failed_jobs: number;
         needs_attention: boolean;
     };
+    manual_scheduler: {
+        can_run_network_tasks: boolean;
+        due_reminders_today: number;
+        unpaid_and_overdue_total: number;
+        pending_sync_count: number;
+    };
 };
+
+type SchedulerTaskKey =
+    | 'generate_invoices'
+    | 'send_reminders'
+    | 'resend_all_reminders'
+    | 'isolate_overdue'
+    | 'sync_pppoe_usage'
+    | 'reconcile_mikrotik';
 
 function formatRp(val: number): string {
     return `Rp ${Math.round(val).toLocaleString('id-ID')}`;
@@ -78,12 +92,14 @@ export default function AdminDashboard({
     monthly_new_customers,
     recent_invoices,
     automation,
+    manual_scheduler,
 }: DashboardProps) {
     const [revMode, setRevMode] = useState<'net' | 'gross'>('net');
     const [revRange, setRevRange] = useState<6 | 12>(6);
     const [custRange, setCustRange] = useState<6 | 12>(6);
     const [hoveredRev, setHoveredRev] = useState<MonthlyRevenuePoint | null>(null);
     const [hoveredCust, setHoveredCust] = useState<MonthlyCustomerPoint | null>(null);
+    const [runningTask, setRunningTask] = useState<SchedulerTaskKey | null>(null);
 
     const revSlice = monthly_revenue.slice(-revRange);
     const revValues = revSlice.map((p) => (revMode === 'net' ? p.net : p.gross));
@@ -114,6 +130,20 @@ export default function AdminDashboard({
 
     const copyPaymentLink = (url: string) => {
         void navigator.clipboard.writeText(url).then(() => notifyCopy('Smart Payment Link copied!'));
+    };
+
+    const runSchedulerTask = (task: SchedulerTaskKey, confirmText: string) => {
+        if (runningTask !== null) return;
+        if (!window.confirm(confirmText)) return;
+        setRunningTask(task);
+        router.post(
+            '/admin/scheduler/run',
+            { task },
+            {
+                preserveScroll: true,
+                onFinish: () => setRunningTask(null),
+            },
+        );
     };
 
     const openTotal = metrics.unpaid_total + metrics.overdue_total;
@@ -317,6 +347,244 @@ export default function AdminDashboard({
                     </div>
                 </div>
             </div>
+
+            {/* Manual Scheduler & Resend Reminders */}
+            <section className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+                    <div>
+                        <h3 className="text-sm font-semibold text-slate-900">
+                            Scheduler Manual &amp; Kirim Ulang Reminder
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                            Jalankan tugas terjadwal secara instan atau kirim ulang pengingat WhatsApp tanpa menunggu
+                            jadwal cron.
+                        </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold ${
+                                automation.scheduler_status === 'healthy'
+                                    ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                                    : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                            }`}
+                        >
+                            Scheduler: {automation.scheduler_status.toUpperCase()}
+                        </span>
+                        <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold ${
+                                automation.worker_status === 'healthy'
+                                    ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                                    : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                            }`}
+                        >
+                            Worker: {automation.worker_status.toUpperCase()}
+                        </span>
+                        <Link
+                            href="/admin/monitoring"
+                            className="rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 font-semibold text-slate-700"
+                        >
+                            Monitoring →
+                        </Link>
+                    </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                    {/* 1. Scheduled Daily Reminders */}
+                    <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-slate-50/50 p-4 gap-3">
+                        <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                                <h4 className="text-xs font-bold text-slate-900">Kirim Reminder Jadwal Hari Ini</h4>
+                                <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                                    08:30 WIB
+                                </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                                Kirim WA pengingat tagihan sesuai jadwal harian (H-7, H-3, H-1, jatuh tempo hari ini,
+                                &amp; H+1).
+                            </p>
+                            <p className="text-[11px] font-semibold text-indigo-700">
+                                {manual_scheduler.due_reminders_today} tagihan cocok jadwal hari ini
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={runningTask !== null}
+                            onClick={() =>
+                                runSchedulerTask(
+                                    'send_reminders',
+                                    `Jalankan scheduler reminder hari ini? (${manual_scheduler.due_reminders_today} tagihan cocok jadwal H-7/H-3/H-1/Hari Ini/H+1)`,
+                                )
+                            }
+                            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-white shadow-xs cursor-pointer"
+                        >
+                            {runningTask === 'send_reminders' ? 'Menjalankan...' : 'Jalankan Reminder Hari Ini'}
+                        </button>
+                    </div>
+
+                    {/* 2. Resend All Unpaid/Overdue Reminders */}
+                    <div className="flex flex-col justify-between rounded-xl border border-emerald-200/90 bg-emerald-50/40 p-4 gap-3">
+                        <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                                <h4 className="text-xs font-bold text-slate-900">
+                                    Kirim Ulang Reminder (Semua Belum Lunas)
+                                </h4>
+                                <span className="rounded-md bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-800">
+                                    Manual
+                                </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600">
+                                Kirim ulang pengingat tagihan WA ke seluruh pelanggan yang masih berstatus Unpaid /
+                                Overdue.
+                            </p>
+                            <p className="text-[11px] font-semibold text-emerald-700">
+                                {manual_scheduler.unpaid_and_overdue_total} tagihan Unpaid &amp; Overdue
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={runningTask !== null || manual_scheduler.unpaid_and_overdue_total === 0}
+                            onClick={() =>
+                                runSchedulerTask(
+                                    'resend_all_reminders',
+                                    `Kirim ulang pengingat WhatsApp ke semua ${manual_scheduler.unpaid_and_overdue_total} tagihan yang masih Unpaid / Overdue?`,
+                                )
+                            }
+                            className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-white shadow-xs cursor-pointer"
+                        >
+                            {runningTask === 'resend_all_reminders'
+                                ? 'Mengirim ke Antrean...'
+                                : 'Kirim Ulang Semua Reminder'}
+                        </button>
+                    </div>
+
+                    {/* 3. Generate Due Invoices */}
+                    <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-slate-50/50 p-4 gap-3">
+                        <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                                <h4 className="text-xs font-bold text-slate-900">Generate Invoice Bulanan (H-7)</h4>
+                                <span className="rounded-md bg-slate-200/70 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                    07:00 WIB
+                                </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                                Terbitkan invoice baru untuk pelanggan aktif mendekati jatuh tempo &amp; kirim WA
+                                tagihan terbit.
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={runningTask !== null}
+                            onClick={() =>
+                                runSchedulerTask(
+                                    'generate_invoices',
+                                    'Jalankan scheduler generate invoice bulanan (H-7) sekarang?',
+                                )
+                            }
+                            className="w-full rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-slate-800 cursor-pointer"
+                        >
+                            {runningTask === 'generate_invoices' ? 'Menjalankan...' : 'Jalankan Generate Invoice'}
+                        </button>
+                    </div>
+
+                    {manual_scheduler.can_run_network_tasks && (
+                        <>
+                            {/* 4. Isolate Overdue Subscriptions */}
+                            <div className="flex flex-col justify-between rounded-xl border border-rose-200/80 bg-rose-50/30 p-4 gap-3">
+                                <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className="text-xs font-bold text-slate-900">
+                                            Isolir Pelanggan Jatuh Tempo
+                                        </h4>
+                                        <span className="rounded-md bg-rose-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-800">
+                                            23:59 WIB
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-600">
+                                        Tandai invoice lewat tempo sebagai Overdue &amp; isolir pelanggan auto-isolate
+                                        yang melewati masa tenggang.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={runningTask !== null}
+                                    onClick={() =>
+                                        runSchedulerTask(
+                                            'isolate_overdue',
+                                            'Jalankan scheduler isolir otomatis sekarang? Pelanggan yang melewati masa tenggang akan diisolir di MikroTik dan menerima notifikasi WA.',
+                                        )
+                                    }
+                                    className="w-full rounded-xl border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-60 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-rose-700 cursor-pointer"
+                                >
+                                    {runningTask === 'isolate_overdue' ? 'Menjalankan...' : 'Jalankan Isolir Overdue'}
+                                </button>
+                            </div>
+
+                            {/* 5. Sync PPPoE Usage & Remote IPs */}
+                            <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-slate-50/50 p-4 gap-3">
+                                <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className="text-xs font-bold text-slate-900">
+                                            Sync Pemakaian &amp; IP PPPoE
+                                        </h4>
+                                        <span className="rounded-md bg-sky-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-700 ring-1 ring-sky-200">
+                                            Tiap 5 menit
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500">
+                                        Ambil sesi PPPoE aktif, catat pemakaian bandwidth, dan tarik Remote Address
+                                        (PPPoE IP) dari MikroTik.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={runningTask !== null}
+                                    onClick={() =>
+                                        runSchedulerTask(
+                                            'sync_pppoe_usage',
+                                            'Jalankan sinkronisasi pemakaian & IP PPPoE dari semua router MikroTik aktif sekarang?',
+                                        )
+                                    }
+                                    className="w-full rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-60 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-sky-800 cursor-pointer"
+                                >
+                                    {runningTask === 'sync_pppoe_usage' ? 'Menyinkronkan...' : 'Sync PPPoE Sekarang'}
+                                </button>
+                            </div>
+
+                            {/* 6. Reconcile Pending MikroTik */}
+                            <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-slate-50/50 p-4 gap-3">
+                                <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className="text-xs font-bold text-slate-900">Reconcile Antrean MikroTik</h4>
+                                        <span className="rounded-md bg-amber-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 ring-1 ring-amber-200">
+                                            Tiap 2 menit
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500">
+                                        Sinkronkan ulang subscription yang provisioning MikroTik-nya masih pending atau
+                                        gagal.
+                                    </p>
+                                    <p className="text-[11px] font-semibold text-amber-700">
+                                        {manual_scheduler.pending_sync_count} antrean pending/failed
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={runningTask !== null}
+                                    onClick={() =>
+                                        runSchedulerTask(
+                                            'reconcile_mikrotik',
+                                            'Jalankan reconcile antrean MikroTik yang masih pending/failed sekarang?',
+                                        )
+                                    }
+                                    className="w-full rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 disabled:cursor-not-allowed px-3 py-2 text-xs font-semibold text-amber-900 cursor-pointer"
+                                >
+                                    {runningTask === 'reconcile_mikrotik' ? 'Memproses...' : 'Reconcile Sekarang'}
+                                </button>
+                            </div>
+                        </>
+                    )}
+                </div>
+            </section>
 
             {/* Interactive Charts Row */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

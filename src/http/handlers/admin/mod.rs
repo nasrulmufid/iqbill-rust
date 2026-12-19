@@ -20,6 +20,7 @@ pub mod packages;
 pub mod payment_settings;
 pub mod phpmyadmin_proxy;
 pub mod routers;
+pub mod scheduler_runs;
 pub mod subscription_active_periods;
 pub mod subscription_cash_payments;
 pub mod subscription_ip_checks;

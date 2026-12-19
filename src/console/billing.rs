@@ -130,10 +130,44 @@ pub async fn isolate_overdue_subscriptions() -> laravel::Result<usize> {
     Ok(isolated)
 }
 
+pub fn scheduled_reminder_template_for_due_date(
+    due_date: laravel::time::civil::Date,
+    today: laravel::time::civil::Date,
+) -> Option<&'static str> {
+    if due_date == billing::add_days(today, 7) {
+        Some("reminder_h7")
+    } else if due_date == billing::add_days(today, 3) {
+        Some("reminder_h3")
+    } else if due_date == billing::add_days(today, 1) {
+        Some("reminder_h1")
+    } else if due_date == today {
+        Some("invoice_due_today")
+    } else if due_date == billing::add_days(today, -1) {
+        Some("invoice_overdue")
+    } else {
+        None
+    }
+}
+
+pub fn manual_resend_template_for_due_date(
+    due_date: laravel::time::civil::Date,
+    today: laravel::time::civil::Date,
+) -> &'static str {
+    if due_date < today {
+        "invoice_overdue"
+    } else if due_date == today {
+        "invoice_due_today"
+    } else if due_date == billing::add_days(today, 1) {
+        "reminder_h1"
+    } else if due_date <= billing::add_days(today, 3) {
+        "reminder_h3"
+    } else {
+        "reminder_h7"
+    }
+}
+
 pub async fn send_due_reminders() -> laravel::Result<usize> {
     let today = billing::today_jakarta();
-    let h_minus_3 = billing::add_days(today, 3);
-    let h_plus_1 = billing::add_days(today, -1);
 
     let unpaid = Invoice::query()
         .filter(
@@ -144,17 +178,7 @@ pub async fn send_due_reminders() -> laravel::Result<usize> {
 
     let mut dispatched = 0usize;
     for inv in unpaid {
-        let template_key = if inv.due_date == h_minus_3 {
-            Some("invoice_reminder_h3")
-        } else if inv.due_date == today {
-            Some("invoice_due_today")
-        } else if inv.due_date == h_plus_1 {
-            Some("invoice_overdue")
-        } else {
-            None
-        };
-
-        if let Some(key) = template_key {
+        if let Some(key) = scheduled_reminder_template_for_due_date(inv.due_date, today) {
             queue::dispatch(SendWhatsAppNotificationJob {
                 customer_id: inv.customer_id,
                 template_key: key.to_string(),
@@ -163,6 +187,32 @@ pub async fn send_due_reminders() -> laravel::Result<usize> {
             .await?;
             dispatched += 1;
         }
+    }
+
+    Ok(dispatched)
+}
+
+pub async fn resend_all_unpaid_reminders() -> laravel::Result<usize> {
+    let today = billing::today_jakarta();
+
+    let unpaid = Invoice::query()
+        .filter(
+            Invoice::status.eq(InvoiceStatus::Unpaid) | Invoice::status.eq(InvoiceStatus::Overdue),
+        )
+        .order_by(Invoice::due_date.asc())
+        .get()
+        .await?;
+
+    let mut dispatched = 0usize;
+    for inv in unpaid {
+        let key = manual_resend_template_for_due_date(inv.due_date, today);
+        queue::dispatch(SendWhatsAppNotificationJob {
+            customer_id: inv.customer_id,
+            template_key: key.to_string(),
+            invoice_id: Some(inv.id),
+        })
+        .await?;
+        dispatched += 1;
     }
 
     Ok(dispatched)
