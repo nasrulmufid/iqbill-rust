@@ -578,3 +578,252 @@ async fn customer_import_reports_validation_failures_without_orphans_and_prevent
 
     Ok(())
 }
+
+#[laravel::test]
+async fn pppoe_static_ip_validation_checks_availability_and_blocks_duplicates(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = laravel::queue::fake();
+
+    let noc = User::factory().noc().create().await?;
+    let finance = User::factory().finance().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = create!(MikrotikRouter::factory() {
+        name: "NAS-PPPOE-01",
+    })
+    .await?;
+
+    let customer_a = create!(Customer::factory() {
+        customer_code: "IQ20260001",
+        full_name: "Budi Santoso",
+    })
+    .await?;
+    let customer_b = create!(Customer::factory() {
+        customer_code: "IQ20260002",
+        full_name: "Siti Aminah",
+    })
+    .await?;
+    let customer_terminated = create!(Customer::factory() {
+        customer_code: "IQ20260003",
+        full_name: "Ex Customer",
+    })
+    .await?;
+
+    let sub_a = create!(Subscription::factory() {
+        customer_id: customer_a.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "budi.pppoe",
+        static_ip_address: Some("172.2.1.4".to_string()),
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    let _sub_terminated = create!(Subscription::factory() {
+        customer_id: customer_terminated.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "ex.pppoe",
+        static_ip_address: Some("172.2.1.99".to_string()),
+        status: SubscriptionStatus::Terminated,
+    })
+    .await?;
+
+    // 1. Finance role cannot access live check endpoint
+    app.get("/admin/subscriptions/check-ip?ip=172.2.1.4")
+        .acting_as(&finance)
+        .await
+        .assert_forbidden();
+
+    // 2. Empty IP -> empty & available
+    let empty_body: serde_json::Value = app
+        .get("/admin/subscriptions/check-ip?ip=")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(empty_body["status"], "empty");
+    assert_eq!(empty_body["available"], true);
+
+    // 3. Invalid IP format
+    let invalid_body: serde_json::Value = app
+        .get("/admin/subscriptions/check-ip?ip=999.2.1.4")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(invalid_body["status"], "invalid");
+    assert_eq!(invalid_body["valid"], false);
+    assert_eq!(invalid_body["available"], false);
+
+    // 4. Taken IP returns conflicting customer & router info
+    let taken_body: serde_json::Value = app
+        .get("/admin/subscriptions/check-ip?ip=172.2.1.4")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(taken_body["status"], "taken");
+    assert_eq!(taken_body["available"], false);
+    assert_eq!(taken_body["conflict"]["customer_name"], "Budi Santoso");
+    assert_eq!(taken_body["conflict"]["customer_code"], "IQ20260001");
+    assert_eq!(taken_body["conflict"]["service_username"], "budi.pppoe");
+    assert_eq!(taken_body["conflict"]["router_name"], "NAS-PPPOE-01");
+    assert!(
+        taken_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Budi Santoso")
+    );
+
+    // 5. Same IP excluding own subscription is available
+    let own_body: serde_json::Value = app
+        .get(format!(
+            "/admin/subscriptions/check-ip?ip=172.2.1.4&exclude_subscription_id={}",
+            sub_a.id
+        ))
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(own_body["status"], "available");
+    assert_eq!(own_body["available"], true);
+
+    // 6. Unused IP and Terminated subscription IP are both available
+    let free_body: serde_json::Value = app
+        .get("/admin/subscriptions/check-ip?ip=172.2.1.10")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(free_body["status"], "available");
+    assert_eq!(free_body["available"], true);
+
+    let recycled_body: serde_json::Value = app
+        .get("/admin/subscriptions/check-ip?ip=172.2.1.99")
+        .acting_as(&noc)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(recycled_body["status"], "available");
+    assert_eq!(recycled_body["available"], true);
+
+    // 7. POST /admin/customers rejects duplicate IP with informative message & creates no orphan
+    let before_customers = Customer::query().count().await?;
+    let cust_err: serde_json::Value = app
+        .post("/admin/customers")
+        .acting_as(&noc)
+        .json(json!({
+            "full_name": "Duplicate IP User",
+            "phone_whatsapp": "6281234567890",
+            "installation_address": "Jl. Mawar No. 1",
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "dup.ip.user",
+            "static_ip_address": "172.2.1.4",
+            "payment_method": "cash",
+            "auto_isolate": true
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["static_ip_address"])
+        .json();
+    let cust_err_msg = cust_err["errors"]["static_ip_address"][0]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        cust_err_msg.contains("Budi Santoso") && cust_err_msg.contains("budi.pppoe"),
+        "expected conflict details in error message, got: {cust_err_msg}"
+    );
+    assert_eq!(Customer::query().count().await?, before_customers);
+
+    // 8. POST /admin/subscriptions rejects duplicate & invalid IP, accepts recycled IP
+    app.post("/admin/subscriptions")
+        .acting_as(&noc)
+        .json(json!({
+            "customer_id": customer_b.id,
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "siti.pppoe",
+            "service_password": "secret",
+            "static_ip_address": "172.2.1.4",
+            "billing_day": 5,
+            "next_billing_date": "2026-12-25",
+            "status": "active"
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["static_ip_address"]);
+
+    app.post("/admin/subscriptions")
+        .acting_as(&noc)
+        .json(json!({
+            "customer_id": customer_b.id,
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "siti.pppoe",
+            "service_password": "secret",
+            "static_ip_address": "not-an-ip",
+            "billing_day": 5,
+            "next_billing_date": "2026-12-25",
+            "status": "active"
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["static_ip_address"]);
+
+    app.post("/admin/subscriptions")
+        .acting_as(&noc)
+        .json(json!({
+            "customer_id": customer_b.id,
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "siti.pppoe",
+            "service_password": "secret",
+            "static_ip_address": "172.2.1.99",
+            "billing_day": 5,
+            "next_billing_date": "2026-12-25",
+            "status": "active"
+        }))
+        .await
+        .assert_redirect_to("/admin/subscriptions");
+
+    let sub_b = Subscription::query()
+        .filter(Subscription::service_username.eq("siti.pppoe"))
+        .first()
+        .await?
+        .expect("sub_b created");
+
+    // 9. PUT /admin/subscriptions/{id} blocks switching to another customer's IP, allows keeping own IP
+    app.put(format!("/admin/subscriptions/{}", sub_b.id))
+        .acting_as(&noc)
+        .json(json!({
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "siti.pppoe",
+            "static_ip_address": "172.2.1.4",
+            "billing_day": 5,
+            "next_billing_date": "2026-12-25",
+            "status": "active"
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["static_ip_address"]);
+
+    app.put(format!("/admin/subscriptions/{}", sub_a.id))
+        .acting_as(&noc)
+        .json(json!({
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "budi.pppoe",
+            "static_ip_address": "172.2.1.4",
+            "billing_day": 5,
+            "next_billing_date": "2026-12-25",
+            "status": "active"
+        }))
+        .await
+        .assert_redirect_to("/admin/subscriptions");
+
+    Ok(())
+}
+

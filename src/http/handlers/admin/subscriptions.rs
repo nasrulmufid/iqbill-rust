@@ -266,6 +266,9 @@ pub async fn store(Valid(form): Valid<StoreSubscriptionForm>) -> laravel::Result
         invalid!(service_username => "PPPoE service username is already in use.");
     }
 
+    let validated_ip =
+        billing::assert_static_ip_available(form.static_ip_address.as_deref(), None).await?;
+
     let isolir_day = form.isolir_day.map(|d| d.clamp(1, 31));
     let activated_at = if form.status == SubscriptionStatus::Active {
         Some(laravel::now())
@@ -279,7 +282,7 @@ pub async fn store(Valid(form): Valid<StoreSubscriptionForm>) -> laravel::Result
         mikrotik_router_id: form.mikrotik_router_id,
         service_username: svc_user,
         service_password_encrypted: form.service_password.as_str(),
-        static_ip_address: clean_opt(form.static_ip_address),
+        static_ip_address: validated_ip,
         isolir_profile_name: clean_opt(form.isolir_profile_name),
         billing_day: form.billing_day,
         isolir_day,
@@ -317,6 +320,12 @@ pub async fn update(
         invalid!(service_username => "PPPoE service username is already in use.");
     }
 
+    let validated_ip = billing::assert_static_ip_available(
+        form.static_ip_address.as_deref(),
+        Some(subscription.id),
+    )
+    .await?;
+
     let password_update = clean_opt(form.service_password);
     let isolir_day = form.isolir_day.map(|d| d.clamp(1, 31));
 
@@ -324,7 +333,7 @@ pub async fn update(
         package_id: form.package_id,
         mikrotik_router_id: form.mikrotik_router_id,
         service_username: svc_user,
-        static_ip_address: clean_opt(form.static_ip_address),
+        static_ip_address: validated_ip,
         isolir_profile_name: clean_opt(form.isolir_profile_name),
         billing_day: form.billing_day,
         isolir_day,

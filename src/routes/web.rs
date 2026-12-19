@@ -179,6 +179,10 @@ pub fn routes(route: &mut Router) {
 
                 // Subscriptions + Manual Active Period + Provision/Reconcile
                 route.get("/subscriptions", admin::subscriptions::index);
+                route.get(
+                    "/subscriptions/check-ip",
+                    admin::subscription_ip_checks::show,
+                );
                 route.post("/subscriptions", admin::subscriptions::store);
                 route.put(
                     "/subscriptions/{subscription}",

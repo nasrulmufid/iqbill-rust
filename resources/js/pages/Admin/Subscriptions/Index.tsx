@@ -3,6 +3,7 @@ import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import PppoeIpInput, { type IpCheckStatus } from '../../../components/PppoeIpInput';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -70,6 +71,7 @@ export default function SubscriptionsIndex({
     const [activeModalSub, setActiveModalSub] = useState<SubscriptionRow | null>(null);
     const [activeDate, setActiveDate] = useState('');
     const [activeReason, setActiveReason] = useState('');
+    const [ipStatus, setIpStatus] = useState<IpCheckStatus>('empty');
 
     const form = useForm({
         customer_id: customers[0]?.id?.toString() ?? '',
@@ -95,6 +97,7 @@ export default function SubscriptionsIndex({
         setEditing(null);
         form.reset();
         form.clearErrors();
+        setIpStatus('empty');
         setShowForm(true);
     };
 
@@ -115,6 +118,7 @@ export default function SubscriptionsIndex({
             status: sub.status,
         });
         form.clearErrors();
+        setIpStatus('empty');
         setShowForm(true);
     };
 
@@ -463,16 +467,17 @@ export default function SubscriptionsIndex({
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className={LABEL_CLS}>Static IP (Optional)</label>
-                            <input
-                                type="text"
-                                placeholder="10.10.10.25"
-                                value={form.data.static_ip_address}
-                                onChange={(e) => form.setData('static_ip_address', e.target.value)}
-                                className={`${INPUT_CLS} font-mono`}
-                            />
-                        </div>
+                        <PppoeIpInput
+                            label="Static IP (Optional)"
+                            placeholder="10.10.10.25"
+                            value={form.data.static_ip_address}
+                            onChange={(val) => form.setData('static_ip_address', val)}
+                            excludeSubscriptionId={editing?.id ?? null}
+                            error={form.errors.static_ip_address}
+                            onStatusChange={setIpStatus}
+                            labelClassName={LABEL_CLS}
+                            inputClassName={INPUT_CLS}
+                        />
                         <div>
                             <label className={LABEL_CLS}>Isolation Profile (Optional)</label>
                             <input
@@ -558,8 +563,13 @@ export default function SubscriptionsIndex({
                         </button>
                         <button
                             type="submit"
-                            disabled={form.processing}
-                            className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 px-5 py-2 text-sm font-semibold text-white shadow-sm cursor-pointer"
+                            disabled={
+                                form.processing ||
+                                ipStatus === 'taken' ||
+                                ipStatus === 'invalid' ||
+                                ipStatus === 'checking'
+                            }
+                            className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed px-5 py-2 text-sm font-semibold text-white shadow-sm cursor-pointer"
                         >
                             {form.processing ? 'Saving...' : 'Save'}
                         </button>

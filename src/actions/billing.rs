@@ -4,11 +4,12 @@ use laravel::numeric::Decimal;
 use laravel::str as lstr;
 use laravel::time::{Timestamp, civil::Date};
 use laravel::validation::invalid;
+use serde::Serialize;
 use serde_json::json;
 
 use crate::models::{
-    AuditLog, CompanySetting, Customer, Invoice, InvoiceStatus, Package, Payment, PaymentStatus,
-    Subscription, SubscriptionStatus, User, UserRole,
+    AuditLog, CompanySetting, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, Payment,
+    PaymentStatus, Subscription, SubscriptionStatus, User, UserRole,
 };
 
 pub const AUDIT_ACTIVE_PERIOD: &str = "subscription.manual_active_period_updated";
@@ -114,6 +115,87 @@ pub async fn assert_router_allowed(package_id: i64, router_id: i64) -> laravel::
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StaticIpConflict {
+    pub subscription_id: i64,
+    pub customer_id: i64,
+    pub customer_name: String,
+    pub customer_code: String,
+    pub service_username: String,
+    pub router_name: String,
+    pub status: SubscriptionStatus,
+}
+
+pub async fn find_static_ip_conflict(
+    ip: &str,
+    exclude_subscription_id: Option<i64>,
+) -> laravel::Result<Option<StaticIpConflict>> {
+    let trimmed = ip.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut query = Subscription::query()
+        .filter(Subscription::static_ip_address.eq(trimmed))
+        .filter(Subscription::status.ne(SubscriptionStatus::Terminated));
+
+    if let Some(exclude_id) = exclude_subscription_id {
+        query = query.filter(Subscription::id.ne(exclude_id));
+    }
+
+    let Some(existing) = query.order_by(Subscription::id.asc()).first().await? else {
+        return Ok(None);
+    };
+
+    let customer = Customer::find(existing.customer_id).await?;
+    let router = MikrotikRouter::find(existing.mikrotik_router_id).await?;
+
+    Ok(Some(StaticIpConflict {
+        subscription_id: existing.id,
+        customer_id: existing.customer_id,
+        customer_name: customer
+            .as_ref()
+            .map(|c| c.full_name.clone())
+            .unwrap_or_else(|| format!("Customer #{}", existing.customer_id)),
+        customer_code: customer
+            .map(|c| c.customer_code)
+            .unwrap_or_else(|| "-".to_string()),
+        service_username: existing.service_username,
+        router_name: router
+            .map(|r| r.name)
+            .unwrap_or_else(|| format!("Router #{}", existing.mikrotik_router_id)),
+        status: existing.status,
+    }))
+}
+
+pub async fn assert_static_ip_available(
+    raw_ip: Option<&str>,
+    exclude_subscription_id: Option<i64>,
+) -> laravel::Result<Option<String>> {
+    let Some(trimmed) = raw_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+
+    let Ok(parsed) = trimmed.parse::<std::net::IpAddr>() else {
+        invalid!(static_ip_address => "PPPoE IP harus berupa alamat IPv4/IPv6 yang valid.");
+    };
+    let normalized = parsed.to_string();
+
+    if let Some(conflict) = find_static_ip_conflict(&normalized, exclude_subscription_id).await? {
+        invalid!(
+            static_ip_address => format!(
+                "IP {normalized} sudah dipakai oleh {} ({}, PPPoE: {}, Router: {}).",
+                conflict.customer_name,
+                conflict.customer_code,
+                conflict.service_username,
+                conflict.router_name,
+            )
+        );
+    }
+
+    Ok(Some(normalized))
 }
 
 /// Sumopod QRIS gateway fee (0.7% + Rp 300) rounded up to the nearest integer.
@@ -928,24 +1010,10 @@ pub async fn register_customer(
         {
             invalid!(service_username => "PPPoE service username is already in use.");
         }
-        if let Some(ip) = input
-            .static_ip_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if ip.parse::<std::net::IpAddr>().is_err() {
-                invalid!(static_ip_address => "Static IP must be a valid IPv4/IPv6 address.");
-            }
-            if Subscription::query()
-                .filter(Subscription::static_ip_address.eq(ip))
-                .exists()
-                .await?
-            {
-                invalid!(static_ip_address => "Static IP address is already assigned.");
-            }
-        }
     }
+
+    let validated_static_ip =
+        assert_static_ip_available(input.static_ip_address.as_deref(), None).await?;
 
     let user = create!(User {
         name: input.full_name.trim(),
@@ -1017,12 +1085,7 @@ pub async fn register_customer(
             mikrotik_router_id: router_id,
             service_username: pppoe_username,
             service_password_encrypted: pppoe_password,
-            static_ip_address: input
-                .static_ip_address
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            static_ip_address: validated_static_ip,
             isolir_profile_name: input
                 .isolir_profile_name
                 .as_deref()

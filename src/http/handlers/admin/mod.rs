@@ -22,6 +22,7 @@ pub mod phpmyadmin_proxy;
 pub mod routers;
 pub mod subscription_active_periods;
 pub mod subscription_cash_payments;
+pub mod subscription_ip_checks;
 pub mod subscriptions;
 pub mod system_backups;
 pub mod ticket_claims;

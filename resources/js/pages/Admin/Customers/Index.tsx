@@ -4,6 +4,7 @@ import EmptyState from '../../../components/EmptyState';
 import LeafletMapPicker from '../../../components/LeafletMapPicker';
 import Modal from '../../../components/Modal';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import PppoeIpInput, { type IpCheckStatus } from '../../../components/PppoeIpInput';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -129,6 +130,7 @@ export default function CustomersIndex({ customers, pagination, search: initialS
     const [showImport, setShowImport] = useState(false);
     const [selectedIds, setSelectedIds] = useState<number[]>([]);
     const [geoNote, setGeoNote] = useState<string | null>(null);
+    const [ipStatus, setIpStatus] = useState<IpCheckStatus>('empty');
 
     useEffect(() => {
         if (flashedImportReport) {
@@ -258,6 +260,7 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                 setShowCreate(false);
                 createForm.reset();
                 setGeoNote(null);
+                setIpStatus('empty');
             },
         });
     };
@@ -915,16 +918,16 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                                     ))}
                                 </select>
                             </div>
-                            <div>
-                                <label className={LABEL_CLS}>PPPoE IP (Remote Address)</label>
-                                <input
-                                    type="text"
-                                    placeholder="10.10.10.25"
-                                    value={createForm.data.static_ip_address}
-                                    onChange={(e) => createForm.setData('static_ip_address', e.target.value)}
-                                    className={`${INPUT_CLS} font-mono`}
-                                />
-                            </div>
+                            <PppoeIpInput
+                                label="PPPoE IP (Remote Address)"
+                                placeholder="10.10.10.25"
+                                value={createForm.data.static_ip_address}
+                                onChange={(val) => createForm.setData('static_ip_address', val)}
+                                error={createForm.errors.static_ip_address}
+                                onStatusChange={setIpStatus}
+                                labelClassName={LABEL_CLS}
+                                inputClassName={INPUT_CLS}
+                            />
                             <div>
                                 <label className={LABEL_CLS}>PPPoE Username (Blank = follow Portal)</label>
                                 <input
@@ -1063,8 +1066,13 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                         </button>
                         <button
                             type="submit"
-                            disabled={createForm.processing}
-                            className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 px-6 py-2.5 text-sm font-semibold text-white shadow-sm cursor-pointer"
+                            disabled={
+                                createForm.processing ||
+                                ipStatus === 'taken' ||
+                                ipStatus === 'invalid' ||
+                                ipStatus === 'checking'
+                            }
+                            className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed px-6 py-2.5 text-sm font-semibold text-white shadow-sm cursor-pointer"
                         >
                             {createForm.processing ? 'Saving...' : 'Save Customer'}
                         </button>
