@@ -24,6 +24,16 @@ pub fn today_jakarta() -> Date {
         .unwrap_or_else(|_| laravel::now().date())
 }
 
+pub fn now_jakarta_date_and_eod() -> (Date, bool) {
+    match laravel::now().in_tz("Asia/Jakarta") {
+        Ok(dt) => {
+            let is_end_of_day = dt.hour() == 23 && dt.minute() >= 55;
+            (dt.date(), is_end_of_day)
+        }
+        Err(_) => (laravel::now().date(), false),
+    }
+}
+
 pub fn add_days(date: Date, days: i64) -> Date {
     use laravel::time::ToSpan;
     if days >= 0 {
@@ -205,7 +215,7 @@ pub fn calculate_gateway_fee(base: Decimal) -> Decimal {
     Decimal::from(fee)
 }
 
-fn resolve_isolir_day_date(period_start: Date, isolir_day: i16) -> Date {
+pub fn resolve_isolir_day_date(period_start: Date, isolir_day: i16) -> Date {
     let target_day = isolir_day.clamp(1, 31) as i8;
     let clamped = target_day.min(period_start.days_in_month());
     let candidate = Date::new(period_start.year(), period_start.month(), clamped)
@@ -266,7 +276,7 @@ pub async fn issue_invoice_with_options(
         Some(explicit) => explicit,
         None => match subscription.isolir_day {
             Some(day) => resolve_isolir_day_date(period_start, day),
-            None => add_days(period_start, i64::from(settings.default_due_days)),
+            None => period_start,
         },
     };
     let status = initial_status.unwrap_or(InvoiceStatus::Unpaid);

@@ -656,3 +656,175 @@ async fn admin_dashboard_manual_scheduler_and_resend_reminders(
     Ok(())
 }
 
+#[laravel::test]
+async fn isolate_overdue_respects_isolir_day_at_eod_and_next_day_without_extra_grace(
+    _app: Application,
+) -> laravel::Result<()> {
+    use laravel::time::civil::Date;
+
+    // Even when global grace_period_days = 3, explicit isolir_day = 19 must isolate on Dec 19 23:59 WIB / Dec 20
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        default_due_days: 7,
+        grace_period_days: 3,
+    })
+    .await?;
+
+    let customer1 = Customer::factory().create().await?;
+    let customer2 = Customer::factory().create().await?;
+    let customer3 = Customer::factory().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+
+    let dec19 = Date::new(2026, 12, 19).unwrap();
+    let dec20 = Date::new(2026, 12, 20).unwrap();
+    let dec22 = Date::new(2026, 12, 22).unwrap();
+
+    // Customer 1: Masa aktif 19 Des, isolir_day = 19, auto_isolate = true (the exact reported bug case)
+    let sub_eod = create!(Subscription::factory() {
+        customer: &customer1,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        auto_isolate: true,
+        billing_day: 19,
+        isolir_day: Some(19),
+        next_billing_date: dec19,
+    })
+    .await?;
+    let inv_eod = billing::issue_invoice_for_subscription(&sub_eod)
+        .await?
+        .expect("invoice for sub_eod");
+    assert_eq!(inv_eod.due_date, dec19);
+
+    // Customer 2: Same (19 Des, isolir_day = 19) to test next-day morning catch-up (Dec 20 08:52 WIB)
+    let sub_next_day = create!(Subscription::factory() {
+        customer: &customer2,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        auto_isolate: true,
+        billing_day: 19,
+        isolir_day: Some(19),
+        next_billing_date: dec19,
+    })
+    .await?;
+    let inv_next_day = billing::issue_invoice_for_subscription(&sub_next_day)
+        .await?
+        .expect("invoice for sub_next_day");
+    assert_eq!(inv_next_day.due_date, dec19);
+
+    // Customer 3: Masa aktif 19 Des, isolir_day = None (Follow Grace Period = 3 days -> isolir Dec 22 23:59)
+    let sub_grace = create!(Subscription::factory() {
+        customer: &customer3,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        auto_isolate: true,
+        billing_day: 19,
+        isolir_day: None::<i16>,
+        next_billing_date: dec19,
+    })
+    .await?;
+    let inv_grace = billing::issue_invoice_for_subscription(&sub_grace)
+        .await?
+        .expect("invoice for sub_grace");
+    // Due date equals Active Until (dec19), NOT dec19 + 7!
+    assert_eq!(inv_grace.due_date, dec19);
+
+    // 1. On Dec 19 daytime (not end-of-day): nobody is isolated yet, invoices stay Unpaid
+    {
+        let q = queue::fake();
+        let isolated = console::billing::isolate_overdue_subscriptions_at(dec19, false).await?;
+        assert_eq!(isolated, 0);
+        q.assert_not_pushed::<MikrotikProvisioningJob>();
+        assert_eq!(
+            Subscription::find_or_fail(sub_eod.id).await?.status,
+            SubscriptionStatus::Active
+        );
+        assert_eq!(
+            Invoice::find_or_fail(inv_eod.id).await?.status,
+            InvoiceStatus::Unpaid
+        );
+    }
+
+    // 2. On Dec 19 23:59 WIB (is_end_of_day = true): sub_eod & sub_next_day ARE isolated & invoices Overdue;
+    //    sub_grace invoice becomes Overdue but stays Active during 3-day grace period
+    {
+        let q = queue::fake();
+        // Temporarily mark sub_next_day as auto_isolate = false so we can test Dec 20 morning separately on it
+        let mut s2 = Subscription::find_or_fail(sub_next_day.id).await?;
+        update!(s2 { auto_isolate: false }).await?;
+
+        let isolated = console::billing::isolate_overdue_subscriptions_at(dec19, true).await?;
+        assert_eq!(isolated, 1);
+
+        assert_eq!(
+            Subscription::find_or_fail(sub_eod.id).await?.status,
+            SubscriptionStatus::Isolated
+        );
+        assert_eq!(
+            Invoice::find_or_fail(inv_eod.id).await?.status,
+            InvoiceStatus::Overdue
+        );
+        assert_eq!(
+            Subscription::find_or_fail(sub_grace.id).await?.status,
+            SubscriptionStatus::Active
+        );
+        assert_eq!(
+            Invoice::find_or_fail(inv_grace.id).await?.status,
+            InvoiceStatus::Overdue
+        );
+        q.assert_pushed_where::<MikrotikProvisioningJob>(|j| {
+            j.subscription_id == sub_eod.id && j.action == "isolate"
+        });
+    }
+
+    // 3. On Dec 20 morning (is_end_of_day = false): re-enable sub_next_day with Unpaid invoice ->
+    //    immediately isolated AND invoice marked Overdue (catch-up without waiting for Dec 20 23:59!)
+    {
+        let q = queue::fake();
+        let mut s2 = Subscription::find_or_fail(sub_next_day.id).await?;
+        update!(s2 { auto_isolate: true }).await?;
+        let mut i2 = Invoice::find_or_fail(inv_next_day.id).await?;
+        update!(i2 { status: InvoiceStatus::Unpaid }).await?;
+
+        let isolated = console::billing::isolate_overdue_subscriptions_at(dec20, false).await?;
+        assert_eq!(isolated, 1);
+
+        assert_eq!(
+            Subscription::find_or_fail(sub_next_day.id).await?.status,
+            SubscriptionStatus::Isolated
+        );
+        assert_eq!(
+            Invoice::find_or_fail(inv_next_day.id).await?.status,
+            InvoiceStatus::Overdue
+        );
+        // sub_grace still in 3-day grace period on Dec 20
+        assert_eq!(
+            Subscription::find_or_fail(sub_grace.id).await?.status,
+            SubscriptionStatus::Active
+        );
+        q.assert_pushed_where::<MikrotikProvisioningJob>(|j| {
+            j.subscription_id == sub_next_day.id && j.action == "isolate"
+        });
+    }
+
+    // 4. On Dec 22 23:59 WIB (end of 3-day grace period): sub_grace is isolated
+    {
+        let q = queue::fake();
+        let isolated = console::billing::isolate_overdue_subscriptions_at(dec22, true).await?;
+        assert_eq!(isolated, 1);
+        assert_eq!(
+            Subscription::find_or_fail(sub_grace.id).await?.status,
+            SubscriptionStatus::Isolated
+        );
+        q.assert_pushed_where::<MikrotikProvisioningJob>(|j| {
+            j.subscription_id == sub_grace.id && j.action == "isolate"
+        });
+    }
+
+    Ok(())
+}
+
+

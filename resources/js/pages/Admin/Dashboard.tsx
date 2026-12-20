@@ -496,7 +496,7 @@ export default function AdminDashboard({
                                             Isolir Pelanggan Jatuh Tempo
                                         </h4>
                                         <span className="rounded-md bg-rose-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-800">
-                                            23:59 WIB
+                                            23:59 WIB / Tiap Jam
                                         </span>
                                     </div>
                                     <p className="text-[11px] text-slate-600">

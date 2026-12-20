@@ -47,17 +47,46 @@ pub async fn generate_due_invoices() -> laravel::Result<usize> {
     Ok(created)
 }
 
-pub async fn isolate_overdue_subscriptions() -> laravel::Result<usize> {
-    let settings = CompanySetting::current().await?;
-    let today = billing::today_jakarta();
-    let grace = i64::from(settings.grace_period_days.max(0));
-    let cutoff = billing::add_days(today, -grace);
+pub fn resolve_isolation_date(
+    sub: &Subscription,
+    inv: &Invoice,
+    grace_period_days: i16,
+) -> laravel::time::civil::Date {
+    match sub.isolir_day {
+        Some(iso_day) => {
+            if inv.due_date < inv.billing_period_start {
+                inv.due_date
+            } else {
+                billing::resolve_isolir_day_date(inv.billing_period_start, iso_day)
+            }
+        }
+        None => billing::add_days(inv.due_date, i64::from(grace_period_days.max(0))),
+    }
+}
 
-    // First transition past-due Unpaid invoices to Overdue status
-    let past_due = Invoice::query()
-        .filter(Invoice::status.eq(InvoiceStatus::Unpaid) & Invoice::due_date.lt(today))
-        .get()
-        .await?;
+pub async fn isolate_overdue_subscriptions() -> laravel::Result<usize> {
+    let (today, is_end_of_day) = billing::now_jakarta_date_and_eod();
+    isolate_overdue_subscriptions_at(today, is_end_of_day).await
+}
+
+pub async fn isolate_overdue_subscriptions_at(
+    today: laravel::time::civil::Date,
+    is_end_of_day: bool,
+) -> laravel::Result<usize> {
+    let settings = CompanySetting::current().await?;
+
+    // First transition Unpaid invoices whose due date has passed (or reached 23:59 WIB today) to Overdue
+    let past_due = if is_end_of_day {
+        Invoice::query()
+            .filter(Invoice::status.eq(InvoiceStatus::Unpaid) & Invoice::due_date.le(today))
+            .get()
+            .await?
+    } else {
+        Invoice::query()
+            .filter(Invoice::status.eq(InvoiceStatus::Unpaid) & Invoice::due_date.lt(today))
+            .get()
+            .await?
+    };
     for mut inv in past_due {
         update!(inv {
             status: InvoiceStatus::Overdue,
@@ -75,28 +104,31 @@ pub async fn isolate_overdue_subscriptions() -> laravel::Result<usize> {
 
     let mut isolated = 0usize;
     for mut sub in active_subs {
-        let overdue_invoice = Invoice::query()
+        let open_invoice = Invoice::query()
             .filter(
                 Invoice::subscription_id.eq(sub.id)
                     & (Invoice::status.eq(InvoiceStatus::Unpaid)
-                        | Invoice::status.eq(InvoiceStatus::Overdue))
-                    & Invoice::due_date.le(cutoff),
+                        | Invoice::status.eq(InvoiceStatus::Overdue)),
             )
             .order_by(Invoice::due_date.asc())
             .first()
             .await?;
 
-        let Some(inv) = overdue_invoice else {
+        let Some(mut inv) = open_invoice else {
             continue;
         };
 
-        // Respect custom per-subscription isolir_day if configured within same month (clamped for shorter months)
-        if let Some(iso_day) = sub.isolir_day
-            && inv.due_date.year() == today.year()
-            && inv.due_date.month() == today.month()
-            && i16::from(today.day()) < iso_day.min(i16::from(today.days_in_month()))
-        {
+        let isolir_date = resolve_isolation_date(&sub, &inv, settings.grace_period_days);
+        let deadline_reached = isolir_date < today || (is_end_of_day && isolir_date == today);
+        if !deadline_reached {
             continue;
+        }
+
+        if inv.status == InvoiceStatus::Unpaid {
+            update!(inv {
+                status: InvoiceStatus::Overdue,
+            })
+            .await?;
         }
 
         let now = laravel::now().timestamp();

@@ -8,10 +8,17 @@ use crate::services::system_health;
 
 #[schedule::tasks]
 fn schedule(schedule: &mut Schedule) {
-    // 23:59 Asia/Jakarta (WIB, UTC+7) == 16:59 UTC
+    // 23:59 Asia/Jakarta (WIB, UTC+7) == 16:59 UTC (same-day isolir_day cutoff)
     schedule
         .command("billing:isolate-overdue")
         .daily_at("16:59")
+        .without_overlapping();
+
+    // Hourly catch-up for strictly past-due invoices & subscriptions (isolir_date < today WIB)
+    schedule
+        .command("billing:isolate-overdue")
+        .name("billing:isolate-overdue-hourly")
+        .hourly()
         .without_overlapping();
 
     // 07:00 Asia/Jakarta (WIB, UTC+7) == 00:00 UTC
