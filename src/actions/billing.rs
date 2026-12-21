@@ -230,6 +230,61 @@ pub fn resolve_isolir_day_date(period_start: Date, isolir_day: i16) -> Date {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaymentCycleResolution {
+    pub next_billing_date: Date,
+    pub billing_day: i16,
+    pub isolir_day: Option<i16>,
+    pub cycle_reset_from_payment: bool,
+}
+
+/// Resolve active-until date & billing cycle when an invoice is paid.
+///
+/// Prepaid rule: if the subscription was already `Isolated` or `PendingInstallation`,
+/// grant a full 1-month active period starting from the payment date (`today + 1 month`)
+/// and shift `billing_day` / `isolir_day` to match the new active cycle.
+/// If the subscription is still `Active`, extend seamlessly from `billing_period_end + 1`.
+pub fn resolve_payment_cycle(
+    sub: &Subscription,
+    invoice: &Invoice,
+    today: Date,
+) -> PaymentCycleResolution {
+    let standard_next = add_days(invoice.billing_period_end, 1);
+    let was_inactive = matches!(
+        sub.status,
+        SubscriptionStatus::Isolated | SubscriptionStatus::PendingInstallation
+    );
+    let from_payment = add_month_no_overflow(today);
+    let cycle_reset =
+        was_inactive && from_payment > standard_next && from_payment > sub.next_billing_date;
+
+    let candidate = if was_inactive && from_payment > standard_next {
+        from_payment
+    } else {
+        standard_next
+    };
+
+    let next_billing_date = if sub.next_billing_date > candidate {
+        sub.next_billing_date
+    } else {
+        candidate
+    };
+
+    let (billing_day, isolir_day) = if cycle_reset {
+        let new_day = i16::from(next_billing_date.day()).clamp(1, 31);
+        (new_day, sub.isolir_day.map(|_| new_day))
+    } else {
+        (sub.billing_day, sub.isolir_day)
+    };
+
+    PaymentCycleResolution {
+        next_billing_date,
+        billing_day,
+        isolir_day,
+        cycle_reset_from_payment: cycle_reset,
+    }
+}
+
 pub async fn issue_invoice_for_subscription(
     subscription: &Subscription,
 ) -> laravel::Result<Option<Invoice>> {
@@ -272,13 +327,7 @@ pub async fn issue_invoice_with_options(
     };
     let total_amount = base + gateway_fee_charged.clone();
 
-    let due_date = match due_date_override {
-        Some(explicit) => explicit,
-        None => match subscription.isolir_day {
-            Some(day) => resolve_isolir_day_date(period_start, day),
-            None => period_start,
-        },
-    };
+    let due_date = due_date_override.unwrap_or(period_start);
     let status = initial_status.unwrap_or(InvoiceStatus::Unpaid);
 
     let tmp_number = format!("TMP-{}", lstr::uuid());
@@ -465,21 +514,21 @@ async fn receive_cash_internal(
 
     let old_sub_status = sub.status;
     let old_sub_next_billing_date = sub.next_billing_date;
+    let old_sub_billing_day = sub.billing_day;
+    let old_sub_isolir_day = sub.isolir_day;
     let needs_restore = matches!(
         sub.status,
         SubscriptionStatus::Isolated | SubscriptionStatus::PendingInstallation
     );
-    let next_billing = add_days(invoice.billing_period_end, 1);
-    let resolved_next_billing = if sub.next_billing_date > next_billing {
-        sub.next_billing_date
-    } else {
-        next_billing
-    };
+    let today = today_jakarta();
+    let cycle = resolve_payment_cycle(&sub, &invoice, today);
 
     if needs_restore {
         let activated = sub.activated_at.unwrap_or(now);
         update!(sub {
-            next_billing_date: resolved_next_billing,
+            next_billing_date: cycle.next_billing_date,
+            billing_day: cycle.billing_day,
+            isolir_day: cycle.isolir_day,
             status: SubscriptionStatus::Active,
             activated_at: Some(activated),
             isolated_at: None::<Timestamp>,
@@ -491,7 +540,7 @@ async fn receive_cash_internal(
         .await?;
     } else {
         update!(sub {
-            next_billing_date: resolved_next_billing,
+            next_billing_date: cycle.next_billing_date,
         })
         .await?;
     }
@@ -505,12 +554,17 @@ async fn receive_cash_internal(
             "status": old_status,
             "subscription_status": old_sub_status,
             "subscription_next_billing_date": old_sub_next_billing_date.to_string(),
+            "subscription_billing_day": old_sub_billing_day,
+            "subscription_isolir_day": old_sub_isolir_day,
         })),
         new_values: Some(json!({
             "status": InvoiceStatus::Paid,
             "payment_code": payment_code,
             "subscription_status": sub.status,
             "subscription_next_billing_date": sub.next_billing_date.to_string(),
+            "subscription_billing_day": sub.billing_day,
+            "subscription_isolir_day": sub.isolir_day,
+            "cycle_reset_from_payment": cycle.cycle_reset_from_payment,
         })),
         ip_address: ip_address.map(str::to_string),
         created_at: Some(now),
@@ -631,6 +685,16 @@ pub async fn void_cash_payment(
         .and_then(|log| log.old_values.as_ref())
         .and_then(|v| v["subscription_status"].as_str())
         .map(str::to_string);
+    let prior_billing_day = cash_audit
+        .as_ref()
+        .and_then(|log| log.old_values.as_ref())
+        .and_then(|v| v["subscription_billing_day"].as_i64())
+        .map(|d| d as i16);
+    let prior_isolir_day = cash_audit
+        .as_ref()
+        .and_then(|log| log.old_values.as_ref())
+        .and_then(|v| v.get("subscription_isolir_day"))
+        .map(|v| v.as_i64().map(|d| d as i16));
 
     let expected_extended_date = add_days(invoice.billing_period_end, 1);
     let reverted_next_billing = if has_newer_paid_invoice {
@@ -641,6 +705,16 @@ pub async fn void_cash_payment(
         invoice.billing_period_start
     } else {
         sub.next_billing_date
+    };
+    let reverted_billing_day = if has_newer_paid_invoice {
+        sub.billing_day
+    } else {
+        prior_billing_day.unwrap_or(sub.billing_day)
+    };
+    let reverted_isolir_day = if has_newer_paid_invoice {
+        sub.isolir_day
+    } else {
+        prior_isolir_day.unwrap_or(sub.isolir_day)
     };
 
     let should_re_isolate = !has_newer_paid_invoice
@@ -654,6 +728,8 @@ pub async fn void_cash_payment(
     if should_re_isolate {
         update!(sub {
             next_billing_date: reverted_next_billing,
+            billing_day: reverted_billing_day,
+            isolir_day: reverted_isolir_day,
             status: SubscriptionStatus::Isolated,
             isolated_at: Some(now),
             mikrotik_sync_status: "pending",
@@ -662,9 +738,14 @@ pub async fn void_cash_payment(
             mikrotik_pending_notify: false,
         })
         .await?;
-    } else if reverted_next_billing != sub.next_billing_date {
+    } else if reverted_next_billing != sub.next_billing_date
+        || reverted_billing_day != sub.billing_day
+        || reverted_isolir_day != sub.isolir_day
+    {
         update!(sub {
             next_billing_date: reverted_next_billing,
+            billing_day: reverted_billing_day,
+            isolir_day: reverted_isolir_day,
         })
         .await?;
     }
@@ -1130,10 +1211,13 @@ pub async fn register_customer(
         })
         .await;
 
+        let initial_due_date = add_days(today, 1);
         if is_cash {
-            let inv = issue_invoice_for_subscription(&sub).await?;
+            let inv = issue_invoice_with_options(&sub, Some(initial_due_date), None).await?;
             let _ = receive_cash_internal(&sub, inv.as_ref(), actor, ip_address, false).await?;
-        } else if let Some(inv) = issue_invoice_for_subscription(&sub).await? {
+        } else if let Some(inv) =
+            issue_invoice_with_options(&sub, Some(initial_due_date), None).await?
+        {
             let settings = CompanySetting::current().await?;
 
             if settings.pregenerate_qris_on_invoice

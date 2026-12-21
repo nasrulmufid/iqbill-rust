@@ -395,3 +395,306 @@ async fn super_admin_can_void_manual_cash_payment_and_rejects_online_qris_void(
 
     Ok(())
 }
+
+#[laravel::test]
+async fn invoice_due_date_matches_active_period_new_customer_is_one_day_and_overdue_stays_payable(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::models::CompanySetting;
+    use laravel::http::client;
+    use laravel::model::update;
+    use laravel::time::ToSpan;
+
+    let _queue = laravel::queue::fake();
+
+    let admin = User::factory().super_admin().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = MikrotikRouter::factory().create().await?;
+    let today = billing::today_jakarta();
+
+    let mut settings = CompanySetting::current().await?;
+    update!(settings {
+        sumopod_environment: "sandbox",
+        sumopod_sandbox_base_url: Some("https://sandbox.sumopod.test/v1/payments".to_string()),
+        sumopod_api_key_encrypted: Some("sp_test_key"),
+        sumopod_webhook_verification_mode: "token",
+        sumopod_webhook_token_encrypted: Some("tok_overdue_test"),
+    })
+    .await?;
+
+    // 1. Existing/recurring subscription: due_date ALWAYS equals active period (next_billing_date),
+    //    even if isolir_day is set to a different day (e.g. 25)
+    let existing_cust = Customer::factory().create().await?;
+    let active_until = Date::constant(2026, 12, 19);
+    let sub_existing = create!(Subscription::factory() {
+        customer: &existing_cust,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Active,
+        billing_day: 19,
+        isolir_day: Some(25),
+        next_billing_date: active_until,
+    })
+    .await?;
+    let inv_existing = billing::issue_invoice_for_subscription(&sub_existing)
+        .await?
+        .expect("recurring invoice");
+    assert_eq!(inv_existing.due_date, active_until);
+
+    // 2. New customer onboarding (Online & Cash): initial invoice due_date is exactly 1 day (today + 1)
+    let expected_new_due = billing::add_days(today, 1);
+
+    app.post("/admin/customers")
+        .acting_as(&admin)
+        .json(json!({
+            "full_name": "Pelanggan Baru Online",
+            "phone_whatsapp": "081234500001",
+            "installation_address": "Jl. Baru Online No. 1",
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "baru.online",
+            "isolir_day": 28,
+            "payment_method": "online",
+            "auto_isolate": true
+        }))
+        .await
+        .assert_redirect();
+
+    let sub_new_online = Subscription::query()
+        .filter(Subscription::service_username.eq("baru.online"))
+        .first()
+        .await?
+        .expect("new online sub");
+    let inv_new_online = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub_new_online.id))
+        .first()
+        .await?
+        .expect("new online invoice");
+    assert_eq!(inv_new_online.due_date, expected_new_due);
+    assert_eq!(inv_new_online.status, InvoiceStatus::Unpaid);
+
+    app.post("/admin/customers")
+        .acting_as(&admin)
+        .json(json!({
+            "full_name": "Pelanggan Baru Cash",
+            "phone_whatsapp": "081234500002",
+            "installation_address": "Jl. Baru Cash No. 2",
+            "package_id": pkg.id,
+            "mikrotik_router_id": router.id,
+            "service_username": "baru.cash",
+            "payment_method": "cash",
+            "auto_isolate": true
+        }))
+        .await
+        .assert_redirect();
+
+    let sub_new_cash = Subscription::query()
+        .filter(Subscription::service_username.eq("baru.cash"))
+        .first()
+        .await?
+        .expect("new cash sub");
+    let inv_new_cash = Invoice::query()
+        .filter(Invoice::subscription_id.eq(sub_new_cash.id))
+        .first()
+        .await?
+        .expect("new cash invoice");
+    assert_eq!(inv_new_cash.due_date, expected_new_due);
+    assert_eq!(inv_new_cash.status, InvoiceStatus::Paid);
+
+    // 3. Overdue invoice (with Isolated subscription & previously expired QRIS attempt) stays fully payable:
+    //    - Smart Pay Link /bayar/{token} expires stale attempt & creates fresh checkout URL
+    //    - Portal /portal/invoices/{id} & POST /portal/invoices/{id}/session (Renew QR) succeed
+    //    - Webhook settlement marks Paid & auto-restores Isolated subscription to Active
+    let portal_user = User::factory().customer().create().await?;
+    let overdue_cust = create!(Customer::factory() {
+        user_id: Some(portal_user.id),
+    })
+    .await?;
+    let overdue_sub = create!(Subscription::factory() {
+        customer_id: overdue_cust.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        status: SubscriptionStatus::Isolated,
+        next_billing_date: billing::add_days(today, -3),
+    })
+    .await?;
+    let mut overdue_inv = billing::issue_invoice_for_subscription(&overdue_sub)
+        .await?
+        .expect("overdue invoice");
+    update!(overdue_inv {
+        status: InvoiceStatus::Overdue,
+    })
+    .await?;
+
+    let past_expiry = laravel::now()
+        .timestamp()
+        .checked_sub(2.hours())
+        .unwrap_or_else(|_| laravel::now().timestamp());
+    let stale_payment = create!(Payment {
+        invoice_id: overdue_inv.id,
+        attempt_number: 1,
+        payment_code: format!("PAY-{}-01", overdue_inv.invoice_number),
+        external_reference: Some("sp_stale_overdue_01".to_string()),
+        gateway: "sumopod_qris",
+        amount: overdue_inv.total_amount.clone(),
+        gateway_fee: laravel::numeric::Decimal::from(0),
+        net_amount: overdue_inv.total_amount.clone(),
+        payment_url: Some("https://checkout.sumopod.test/sp_stale_01".to_string()),
+        qris_expires_at: Some(past_expiry),
+        status: PaymentStatus::Pending,
+    })
+    .await?;
+    update!(overdue_inv {
+        payment_attempt_count: 1,
+    })
+    .await?;
+
+    // 3a. Smart Pay Link creates fresh Attempt #2 & expires stale Attempt #1
+    {
+        let _http = client::fake().with(
+            "sandbox.sumopod.test/*",
+            |req: &laravel::http::client::Request| {
+                if req.method() == laravel::http::Method::GET {
+                    return client::response().status(404);
+                }
+                client::response().json(json!({
+                    "payment_id": "sp_overdue_fresh_02",
+                    "payment_link_url": "https://checkout.sumopod.test/sp_overdue_fresh_02",
+                    "payment_code": "00020101021226660014ID.CO.QRIS.OVERDUE02",
+                    "fee": 0
+                }))
+            },
+        );
+
+        app.get(format!("/bayar/{}", overdue_inv.public_token))
+            .await
+            .assert_redirect_to("https://checkout.sumopod.test/sp_overdue_fresh_02");
+    }
+
+    assert_eq!(
+        Payment::find_or_fail(stale_payment.id).await?.status,
+        PaymentStatus::Expired
+    );
+
+    // 3b. Portal invoice detail & Renew QR (force_new: true) work on Overdue invoice
+    {
+        let _http = client::fake().with(
+            "sandbox.sumopod.test/*",
+            |req: &laravel::http::client::Request| {
+                if req.method() == laravel::http::Method::GET {
+                    return client::response().status(404);
+                }
+                client::response().json(json!({
+                    "payment_id": "sp_overdue_renew_03",
+                    "payment_link_url": "https://checkout.sumopod.test/sp_overdue_renew_03",
+                    "payment_code": "00020101021226660014ID.CO.QRIS.OVERDUE03",
+                    "fee": 0
+                }))
+            },
+        );
+
+        app.get(format!("/portal/invoices/{}", overdue_inv.id))
+            .acting_as(&portal_user)
+            .await
+            .assert_ok()
+            .assert_inertia()
+            .component("Portal/Invoices/Show")
+            .equals("invoice.status", "overdue");
+
+        let renewed: serde_json::Value = app
+            .post(format!("/portal/invoices/{}/session", overdue_inv.id))
+            .acting_as(&portal_user)
+            .json(json!({ "force_new": true }))
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            renewed["payment_url"],
+            "https://checkout.sumopod.test/sp_overdue_renew_03"
+        );
+    }
+
+    // 3c. Webhook payment.succeeded settles the Overdue invoice & restores Isolated subscription to Active
+    let latest_pay = Payment::query()
+        .filter(Payment::external_reference.eq("sp_overdue_renew_03"))
+        .first()
+        .await?
+        .expect("renewed payment");
+
+    app.post("/api/webhooks/sumopod")
+        .header("x-webhook-token", "tok_overdue_test")
+        .json(json!({
+            "event_type": "payment.succeeded",
+            "data": {
+                "payment_id": "sp_overdue_renew_03",
+                "order_id": latest_pay.payment_code,
+                "amount": overdue_inv.total_amount.to_string().parse::<f64>().unwrap_or(0.0),
+                "currency": "IDR",
+                "status": "succeeded"
+            }
+        }))
+        .await
+        .assert_ok();
+
+    assert_eq!(
+        Invoice::find_or_fail(overdue_inv.id).await?.status,
+        InvoiceStatus::Paid
+    );
+    let restored_overdue_sub = Subscription::find_or_fail(overdue_sub.id).await?;
+    assert_eq!(restored_overdue_sub.status, SubscriptionStatus::Active);
+    assert_eq!(
+        restored_overdue_sub.next_billing_date,
+        billing::add_month_no_overflow(today)
+    );
+
+    // 4. Verify prepaid Option 1 cycle calculation:
+    //    - Overdue 20 Dec 2026 (Isolated) paid on 10 Feb 2027 -> active until 10 Mar 2027, billing/isolir day = 10
+    //    - Overdue 20 Dec 2026 (Isolated) paid on 25 Dec 2026 -> active until 25 Jan 2027, billing/isolir day = 25
+    //    - Active 20 Dec 2026 paid early on 15 Dec 2026 -> active until 20 Jan 2027, billing/isolir day stays 20
+    let mut sub_case = create!(Subscription::factory() {
+        customer: &existing_cust,
+        package: &pkg,
+        router: &router,
+        status: SubscriptionStatus::Isolated,
+        billing_day: 20,
+        isolir_day: Some(20),
+        next_billing_date: Date::constant(2026, 12, 20),
+    })
+    .await?;
+    let inv_dec20 = billing::issue_invoice_for_subscription(&sub_case)
+        .await?
+        .expect("dec 20 invoice");
+    assert_eq!(inv_dec20.due_date, Date::constant(2026, 12, 20));
+    assert_eq!(inv_dec20.billing_period_end, Date::constant(2027, 1, 19));
+
+    let paid_feb10 =
+        billing::resolve_payment_cycle(&sub_case, &inv_dec20, Date::constant(2027, 2, 10));
+    assert_eq!(paid_feb10.next_billing_date, Date::constant(2027, 3, 10));
+    assert_eq!(paid_feb10.billing_day, 10);
+    assert_eq!(paid_feb10.isolir_day, Some(10));
+    assert!(paid_feb10.cycle_reset_from_payment);
+
+    let paid_dec25 =
+        billing::resolve_payment_cycle(&sub_case, &inv_dec20, Date::constant(2026, 12, 25));
+    assert_eq!(paid_dec25.next_billing_date, Date::constant(2027, 1, 25));
+    assert_eq!(paid_dec25.billing_day, 25);
+    assert_eq!(paid_dec25.isolir_day, Some(25));
+    assert!(paid_dec25.cycle_reset_from_payment);
+
+    update!(sub_case {
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+    let paid_early_dec15 =
+        billing::resolve_payment_cycle(&sub_case, &inv_dec20, Date::constant(2026, 12, 15));
+    assert_eq!(
+        paid_early_dec15.next_billing_date,
+        Date::constant(2027, 1, 20)
+    );
+    assert_eq!(paid_early_dec15.billing_day, 20);
+    assert_eq!(paid_early_dec15.isolir_day, Some(20));
+    assert!(!paid_early_dec15.cycle_reset_from_payment);
+
+    Ok(())
+}
+

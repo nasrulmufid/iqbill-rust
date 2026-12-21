@@ -121,7 +121,7 @@ export default function PortalInvoiceShow({
         return () => clearInterval(poll);
     }, [invoice.id, isPaid]);
 
-    const generateSession = () => {
+    const generateSession = (forceNew = false) => {
         setCreatingSession(true);
         setSessionError(null);
         const xsrf = document.cookie
@@ -135,6 +135,7 @@ export default function PortalInvoiceShow({
                 'Content-Type': 'application/json',
                 ...(xsrf ? { 'X-XSRF-TOKEN': decodeURIComponent(xsrf) } : {}),
             },
+            body: JSON.stringify({ force_new: forceNew }),
         })
             .then(async (res) => {
                 const json = (await res.json().catch(() => ({}))) as Record<string, string | null>;
@@ -354,6 +355,13 @@ export default function PortalInvoiceShow({
                                 </span>
                             </div>
 
+                            {invoice.status === 'overdue' && (
+                                <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 text-left">
+                                    Tagihan ini sudah melewati jatuh tempo (<strong>{invoice.due_date}</strong>), namun
+                                    Anda tetap dapat membayarnya via QRIS di bawah agar layanan aktif kembali otomatis.
+                                </div>
+                            )}
+
                             {sessionError && (
                                 <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 text-left">
                                     {sessionError}
@@ -379,7 +387,7 @@ export default function PortalInvoiceShow({
                                     </p>
                                     <button
                                         type="button"
-                                        onClick={generateSession}
+                                        onClick={() => generateSession(false)}
                                         disabled={creatingSession}
                                         className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
                                     >
@@ -411,7 +419,7 @@ export default function PortalInvoiceShow({
                                 {payment && (
                                     <button
                                         type="button"
-                                        onClick={generateSession}
+                                        onClick={() => generateSession(true)}
                                         disabled={creatingSession}
                                         className="rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-2 text-xs font-semibold text-indigo-700 cursor-pointer"
                                     >

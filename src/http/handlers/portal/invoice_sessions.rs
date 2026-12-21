@@ -1,4 +1,5 @@
 use laravel::auth::Authenticated;
+use laravel::http::Request;
 use laravel::prelude::*;
 use serde_json::json;
 
@@ -8,6 +9,7 @@ use crate::services::sumopod;
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     invoice: Invoice,
+    request: Request,
 ) -> laravel::Result<Response> {
     user.authorize(InvoicePolicy::pay, &invoice).await?;
 
@@ -15,7 +17,13 @@ pub async fn store(
         return Ok(Json(json!({ "message": "Invoice is not payable." })).with_status(422));
     }
 
-    match sumopod::get_or_create_active_session(&invoice).await {
+    let raw_bytes: &[u8] = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
+    let force_new = serde_json::from_slice::<serde_json::Value>(raw_bytes)
+        .ok()
+        .and_then(|v| v["force_new"].as_bool())
+        .unwrap_or(false);
+
+    match sumopod::get_or_create_active_session_with_options(&invoice, force_new).await {
         Ok(payment) => {
             let amount = payment
                 .amount

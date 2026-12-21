@@ -650,9 +650,12 @@ pub async fn get_or_create_active_session_with_options(
                     status: PaymentStatus::Cancelled,
                 })
                 .await;
-            } else if existing.qris_expires_at.is_none_or(|exp| exp > now)
-                && existing.payment_url.is_some()
-            {
+            } else if existing.qris_expires_at.is_some_and(|exp| exp <= now) {
+                let _ = update!(existing {
+                    status: PaymentStatus::Expired,
+                })
+                .await;
+            } else if existing.payment_url.is_some() {
                 return Ok(existing);
             }
         }
@@ -920,12 +923,8 @@ async fn apply_sumopod_settlement(
     }
 
     let mut sub = Subscription::find_or_fail(invoice.subscription_id).await?;
-    let next_billing = billing::add_days(invoice.billing_period_end, 1);
-    let resolved_next = if sub.next_billing_date > next_billing {
-        sub.next_billing_date
-    } else {
-        next_billing
-    };
+    let today = billing::today_jakarta();
+    let cycle = billing::resolve_payment_cycle(&sub, invoice, today);
 
     if matches!(
         sub.status,
@@ -936,7 +935,9 @@ async fn apply_sumopod_settlement(
             status: SubscriptionStatus::Active,
             activated_at: Some(activated),
             isolated_at: None::<Timestamp>,
-            next_billing_date: resolved_next,
+            next_billing_date: cycle.next_billing_date,
+            billing_day: cycle.billing_day,
+            isolir_day: cycle.isolir_day,
             mikrotik_sync_status: "pending",
             mikrotik_pending_action: Some("restore".to_string()),
             mikrotik_pending_invoice_id: Some(invoice.id),
@@ -951,7 +952,7 @@ async fn apply_sumopod_settlement(
         .await;
     } else {
         update!(sub {
-            next_billing_date: resolved_next,
+            next_billing_date: cycle.next_billing_date,
         })
         .await?;
     }

@@ -360,14 +360,14 @@ async fn customer_migration_import_with_expired_day_handles_isolation_h7_and_rei
     assert_eq!(inv_isolir.status, InvoiceStatus::Overdue);
     assert_eq!(inv_isolir.due_date, expired_past);
 
-    // Paying the imported overdue invoice restores service and extends active period by 1 month
+    // Paying the imported overdue invoice restores service for a full 1 month from payment date (prepaid)
     let (paid_inv, _payment) = billing::receive_cash(&sub_isolir, Some(&inv_isolir), None, None).await?;
     assert_eq!(paid_inv.status, InvoiceStatus::Paid);
     let restored_sub = Subscription::find_or_fail(sub_isolir.id).await?;
     assert_eq!(restored_sub.status, SubscriptionStatus::Active);
     assert_eq!(
         restored_sub.next_billing_date,
-        billing::add_month_no_overflow(expired_past)
+        billing::add_month_no_overflow(today)
     );
 
     // 2. Within H-7 -> Active + Unpaid invoice with due_date = within_h7
