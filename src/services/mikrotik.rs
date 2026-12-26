@@ -488,6 +488,52 @@ pub async fn delete_secret(router: &MikrotikRouter, secret_id: &str) -> Result<(
     }
 }
 
+pub async fn rename_secret_if_exists(
+    router: &MikrotikRouter,
+    old_name: &str,
+    new_name: &str,
+) -> Result<bool, String> {
+    let old_trimmed = old_name.trim();
+    let new_trimmed = new_name.trim();
+    if old_trimmed.is_empty() || new_trimmed.is_empty() || old_trimmed == new_trimmed {
+        return Ok(false);
+    }
+
+    if router.ros_version_type == "v6" {
+        let query = format!("?name={old_trimmed}");
+        let rows = ros6_command(router, &["/ppp/secret/print", &query]).await?;
+        let Some(existing_id) = rows.first().and_then(|r| r.get(".id")) else {
+            return Ok(false);
+        };
+        let id_arg = format!("=.id={existing_id}");
+        let name_arg = format!("=name={new_trimmed}");
+        ros6_command(router, &["/ppp/secret/set", &id_arg, &name_arg]).await?;
+        return Ok(true);
+    }
+
+    let existing = ros7_get(
+        router,
+        &format!("/ppp/secret?name={}", encode_query_component(old_trimmed)),
+    )
+    .await?;
+    let Some(existing_id) = existing
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|item| item[".id"].as_str())
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(false);
+    };
+
+    ros7_patch(
+        router,
+        &format!("/ppp/secret/{existing_id}"),
+        json!({ "name": new_trimmed }),
+    )
+    .await?;
+    Ok(true)
+}
+
 pub async fn create_profile(
     router: &MikrotikRouter,
     name: &str,

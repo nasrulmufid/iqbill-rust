@@ -3,6 +3,7 @@ import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import LeafletMapPicker from '../../../components/LeafletMapPicker';
 import Modal from '../../../components/Modal';
+import PppoeIpInput, { type IpCheckStatus } from '../../../components/PppoeIpInput';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -84,6 +85,8 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
     const [activeSub, setActiveSub] = useState<SubItem | null>(null);
     const [activeDate, setActiveDate] = useState('');
     const [activeReason, setActiveReason] = useState('');
+    const [pppoeSub, setPppoeSub] = useState<SubItem | null>(null);
+    const [pppoeIpStatus, setPppoeIpStatus] = useState<IpCheckStatus>('empty');
 
     const profileForm = useForm({
         customer_code: customer.customer_code,
@@ -101,6 +104,13 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
         email: portal_user?.email ?? customer.email ?? '',
         password: '',
         is_active: portal_user?.is_active ?? true,
+    });
+
+    const pppoeForm = useForm({
+        service_username: '',
+        service_password: '',
+        static_ip_address: '',
+        sync_to_mikrotik: true,
     });
 
     const captureCurrentLocation = () => {
@@ -130,6 +140,37 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
         setActiveSub(sub);
         setActiveDate(sub.next_billing_date);
         setActiveReason('');
+    };
+
+    const openPppoeModal = (sub: SubItem) => {
+        setPppoeSub(sub);
+        pppoeForm.setData({
+            service_username: sub.service_username,
+            service_password: '',
+            static_ip_address: sub.static_ip_address ?? '',
+            sync_to_mikrotik: true,
+        });
+        pppoeForm.clearErrors();
+        setPppoeIpStatus('empty');
+    };
+
+    const handlePppoeSave = (e: FormEvent) => {
+        e.preventDefault();
+        if (!pppoeSub) return;
+        pppoeForm.transform((data) => ({
+            ...data,
+            service_username: data.service_username.trim(),
+            service_password: data.service_password.trim() || null,
+            static_ip_address: data.static_ip_address.trim() || null,
+        }));
+        pppoeForm.patch(`/admin/subscriptions/${pppoeSub.id}/pppoe-credentials`, {
+            preserveScroll: true,
+            onSuccess: () => {
+                setPppoeSub(null);
+                pppoeForm.reset();
+                setPppoeIpStatus('empty');
+            },
+        });
     };
 
     const handleActivePeriod = (e: FormEvent) => {
@@ -474,6 +515,26 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
                                         <div className="flex flex-wrap items-center gap-2">
                                             <button
                                                 type="button"
+                                                onClick={() => openPppoeModal(sub)}
+                                                className="inline-flex items-center gap-1.5 rounded-xl border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 cursor-pointer"
+                                            >
+                                                <svg
+                                                    className="h-3.5 w-3.5"
+                                                    fill="none"
+                                                    viewBox="0 0 24 24"
+                                                    stroke="currentColor"
+                                                    strokeWidth={2}
+                                                >
+                                                    <path
+                                                        strokeLinecap="round"
+                                                        strokeLinejoin="round"
+                                                        d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z"
+                                                    />
+                                                </svg>
+                                                Edit PPPoE
+                                            </button>
+                                            <button
+                                                type="button"
                                                 onClick={() => openActiveModal(sub)}
                                                 className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer"
                                             >
@@ -714,6 +775,94 @@ export default function CustomerShow({ customer, portal_user, subscriptions, inv
                             }`}
                         >
                             {willAutoRestore ? 'Save & Auto-Restore' : 'Save Active Period'}
+                        </button>
+                    </div>
+                </form>
+            </Modal>
+
+            {/* Edit PPPoE Credentials Modal */}
+            <Modal
+                open={Boolean(pppoeSub)}
+                onClose={() => setPppoeSub(null)}
+                title="Edit PPPoE Account"
+                subtitle={pppoeSub ? `${pppoeSub.package_name} · Router: ${pppoeSub.router_name}` : undefined}
+                maxWidth="md"
+            >
+                <form onSubmit={handlePppoeSave} className="space-y-4">
+                    <div>
+                        <label className={LABEL_CLS}>PPPoE Username *</label>
+                        <input
+                            type="text"
+                            required
+                            value={pppoeForm.data.service_username}
+                            onChange={(e) => pppoeForm.setData('service_username', e.target.value)}
+                            placeholder="pppoe_username"
+                            className={`${INPUT_CLS} font-mono`}
+                        />
+                        {pppoeForm.errors.service_username && (
+                            <p className="mt-1 text-[11px] font-medium text-rose-600">
+                                {pppoeForm.errors.service_username}
+                            </p>
+                        )}
+                    </div>
+
+                    <div>
+                        <label className={LABEL_CLS}>PPPoE Password Baru (Kosongkan jika tidak diubah)</label>
+                        <input
+                            type="text"
+                            value={pppoeForm.data.service_password}
+                            onChange={(e) => pppoeForm.setData('service_password', e.target.value)}
+                            placeholder="Biarkan kosong untuk mempertahankan password lama"
+                            className={`${INPUT_CLS} font-mono`}
+                        />
+                        {pppoeForm.errors.service_password && (
+                            <p className="mt-1 text-[11px] font-medium text-rose-600">
+                                {pppoeForm.errors.service_password}
+                            </p>
+                        )}
+                    </div>
+
+                    <PppoeIpInput
+                        label="PPPoE IP / Remote Address (Opsional)"
+                        placeholder="10.10.10.25"
+                        value={pppoeForm.data.static_ip_address}
+                        onChange={(val) => pppoeForm.setData('static_ip_address', val)}
+                        excludeSubscriptionId={pppoeSub?.id ?? null}
+                        error={pppoeForm.errors.static_ip_address}
+                        onStatusChange={setPppoeIpStatus}
+                        labelClassName={LABEL_CLS}
+                        inputClassName={INPUT_CLS}
+                    />
+
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            checked={pppoeForm.data.sync_to_mikrotik}
+                            onChange={(e) => pppoeForm.setData('sync_to_mikrotik', e.target.checked)}
+                            className="h-4 w-4 rounded border-slate-300"
+                        />
+                        Sinkronkan langsung ke MikroTik (otomatis rename secret jika username berubah)
+                    </label>
+
+                    <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+                        <button
+                            type="button"
+                            onClick={() => setPppoeSub(null)}
+                            className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            disabled={
+                                pppoeForm.processing ||
+                                pppoeIpStatus === 'taken' ||
+                                pppoeIpStatus === 'invalid' ||
+                                pppoeIpStatus === 'checking'
+                            }
+                            className="rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed px-5 py-2 text-sm font-semibold text-white shadow-sm cursor-pointer"
+                        >
+                            {pppoeForm.processing ? 'Saving...' : 'Save PPPoE'}
                         </button>
                     </div>
                 </form>

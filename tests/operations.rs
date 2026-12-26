@@ -1021,4 +1021,165 @@ async fn customer_detail_shows_pppoe_ip_and_mikrotik_ip_sync_pulls_manual_remote
     Ok(())
 }
 
+#[laravel::test]
+async fn customer_detail_can_edit_pppoe_username_password_and_rename_mikrotik_secret(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::models::AuditLog;
+    use laravel::http::client;
+
+    let noc = User::factory().noc().create().await?;
+    let finance = User::factory().finance().create().await?;
+    let pkg = Package::factory().create().await?;
+    let router = create!(MikrotikRouter::factory() {
+        name: "NAS-PPPOE-EDIT",
+        ros_version_type: "v7",
+        host: "10.77.0.1",
+        rest_port: 443,
+        use_ssl: true,
+        is_active: true,
+    })
+    .await?;
+
+    let customer_a = Customer::factory().create().await?;
+    let customer_b = Customer::factory().create().await?;
+
+    let sub_a = create!(Subscription::factory() {
+        customer_id: customer_a.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "pppoe.old",
+        service_password_encrypted: "oldpass123",
+        static_ip_address: Some("172.2.2.10".to_string()),
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    let _sub_b = create!(Subscription::factory() {
+        customer_id: customer_b.id,
+        package_id: pkg.id,
+        mikrotik_router_id: router.id,
+        service_username: "pppoe.taken",
+        static_ip_address: Some("172.2.2.20".to_string()),
+        status: SubscriptionStatus::Active,
+    })
+    .await?;
+
+    // 1. Finance cannot edit PPPoE credentials
+    app.patch(format!("/admin/subscriptions/{}/pppoe-credentials", sub_a.id))
+        .acting_as(&finance)
+        .json(json!({
+            "service_username": "pppoe.blocked",
+            "sync_to_mikrotik": false
+        }))
+        .await
+        .assert_forbidden();
+
+    // 2. Duplicate username & duplicate IP are rejected with 422
+    app.patch(format!("/admin/subscriptions/{}/pppoe-credentials", sub_a.id))
+        .acting_as(&noc)
+        .json(json!({
+            "service_username": "pppoe.taken",
+            "static_ip_address": "172.2.2.10",
+            "sync_to_mikrotik": false
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["service_username"]);
+
+    app.patch(format!("/admin/subscriptions/{}/pppoe-credentials", sub_a.id))
+        .acting_as(&noc)
+        .json(json!({
+            "service_username": "pppoe.old",
+            "static_ip_address": "172.2.2.20",
+            "sync_to_mikrotik": false
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["static_ip_address"]);
+
+    // 3. Updating username + password + IP with sync_to_mikrotik renames old secret and updates MikroTik
+    {
+        let http = client::fake().with(
+            "*10.77.0.1*/rest/*",
+            |req: &laravel::http::client::Request| {
+                let url = req.url();
+                if req.method() == laravel::http::Method::GET && url.contains("/ppp/profile") {
+                    return client::response().json(json!([{ ".id": "*P1", "name": "default" }]));
+                }
+                if req.method() == laravel::http::Method::GET
+                    && url.contains("/ppp/secret?name=pppoe.old")
+                {
+                    return client::response().json(json!([{ ".id": "*S1", "name": "pppoe.old" }]));
+                }
+                if req.method() == laravel::http::Method::GET
+                    && url.contains("/ppp/secret?name=pppoe.new")
+                {
+                    return client::response().json(json!([{ ".id": "*S1", "name": "pppoe.new" }]));
+                }
+                client::response().json(json!({ ".id": "*S1" }))
+            },
+        );
+
+        app.patch(format!("/admin/subscriptions/{}/pppoe-credentials", sub_a.id))
+            .acting_as(&noc)
+            .json(json!({
+                "service_username": "pppoe.new",
+                "service_password": "newsecret999",
+                "static_ip_address": "172.2.2.15",
+                "sync_to_mikrotik": true
+            }))
+            .await
+            .assert_redirect();
+
+        // Confirm rename PATCH happened on old secret ID with new name, and password was pushed
+        http.assert_sent(|req| {
+            req.method() == laravel::http::Method::PATCH
+                && req.url().ends_with("/rest/ppp/secret/*S1")
+                && String::from_utf8_lossy(req.body()).contains("\"name\":\"pppoe.new\"")
+        });
+        http.assert_sent(|req| {
+            req.method() == laravel::http::Method::PATCH
+                && req.url().ends_with("/rest/ppp/secret/*S1")
+                && String::from_utf8_lossy(req.body()).contains("\"password\":\"newsecret999\"")
+                && String::from_utf8_lossy(req.body()).contains("\"remote-address\":\"172.2.2.15\"")
+        });
+    }
+
+    let updated = Subscription::find_or_fail(sub_a.id).await?;
+    assert_eq!(updated.service_username, "pppoe.new");
+    assert_eq!(updated.service_password_encrypted.as_str(), "newsecret999");
+    assert_eq!(updated.static_ip_address.as_deref(), Some("172.2.2.15"));
+    assert_eq!(updated.mikrotik_sync_status, "synced");
+
+    // 4. Leaving password blank preserves existing password, and audit log does NOT leak plaintext password
+    app.patch(format!("/admin/subscriptions/{}/pppoe-credentials", sub_a.id))
+        .acting_as(&noc)
+        .json(json!({
+            "service_username": "pppoe.new2",
+            "service_password": "",
+            "static_ip_address": "172.2.2.15",
+            "sync_to_mikrotik": false
+        }))
+        .await
+        .assert_redirect();
+
+    let updated2 = Subscription::find_or_fail(sub_a.id).await?;
+    assert_eq!(updated2.service_username, "pppoe.new2");
+    assert_eq!(updated2.service_password_encrypted.as_str(), "newsecret999");
+
+    let audits = AuditLog::query()
+        .filter(AuditLog::action.eq("subscription.pppoe_credentials_updated"))
+        .get()
+        .await?;
+    assert_eq!(audits.len(), 2);
+    for a in &audits {
+        let serialized = serde_json::to_string(&a.new_values).unwrap_or_default();
+        assert!(!serialized.contains("newsecret999"));
+    }
+
+    Ok(())
+}
+
+
 

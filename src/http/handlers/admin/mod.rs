@@ -24,6 +24,7 @@ pub mod scheduler_runs;
 pub mod subscription_active_periods;
 pub mod subscription_cash_payments;
 pub mod subscription_ip_checks;
+pub mod subscription_pppoe_credentials;
 pub mod subscriptions;
 pub mod system_backups;
 pub mod ticket_claims;

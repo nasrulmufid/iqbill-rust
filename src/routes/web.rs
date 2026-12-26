@@ -197,6 +197,10 @@ pub fn routes(route: &mut Router) {
                     "/subscriptions/{subscription}/active-period",
                     admin::subscription_active_periods::update,
                 );
+                route.patch(
+                    "/subscriptions/{subscription}/pppoe-credentials",
+                    admin::subscription_pppoe_credentials::update,
+                );
                 route.post(
                     "/subscriptions/{subscription}/provision",
                     admin::mikrotik_actions::provision_subscription,
