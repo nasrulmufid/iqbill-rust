@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { type FormEvent, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import { SortableTh, nextSortDirection } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout, { notifyCopy } from '../../../layouts/AppLayout';
 
@@ -28,6 +29,8 @@ type Props = {
     pagination: PaginationMeta;
     status: string;
     search: string;
+    sort: string;
+    dir: string;
 };
 
 function formatRupiah(v: string | number): string {
@@ -35,13 +38,42 @@ function formatRupiah(v: string | number): string {
     return `Rp ${new Intl.NumberFormat('id-ID').format(Number.isFinite(n) ? n : 0)}`;
 }
 
-export default function InvoicesIndex({ invoices, pagination, status: initialStatus, search: initialSearch }: Props) {
+export default function InvoicesIndex({
+    invoices,
+    pagination,
+    status: initialStatus,
+    search: initialSearch,
+    sort: activeSort,
+    dir: activeDir,
+}: Props) {
     const [status, setStatus] = useState(initialStatus);
     const [search, setSearch] = useState(initialSearch);
 
+    const visit = (next: { status?: string; search?: string; sort?: string; dir?: string }) => {
+        const params: Record<string, string> = {};
+        if (next.status) params.status = next.status;
+        if (next.search) params.search = next.search;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/admin/invoices', params, { preserveState: true, replace: true });
+    };
+
     const handleFilter = (e: FormEvent) => {
         e.preventDefault();
-        router.get('/admin/invoices', { status, search }, { preserveState: true, replace: true });
+        visit({ status, search, sort: activeSort, dir: activeDir });
+    };
+
+    const handleReset = () => {
+        setStatus('');
+        setSearch('');
+        router.get('/admin/invoices', {}, { preserveState: true, replace: true });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visit({ status: initialStatus, search: initialSearch, sort: key, dir: nextDir });
     };
 
     const copyLink = (url: string) => {
@@ -58,7 +90,7 @@ export default function InvoicesIndex({ invoices, pagination, status: initialSta
                         type="text"
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Search invoice # or customer..."
+                        placeholder="Search invoice #, customer, package..."
                         className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
                     />
                     <select
@@ -78,6 +110,15 @@ export default function InvoicesIndex({ invoices, pagination, status: initialSta
                     >
                         Filter
                     </button>
+                    {(initialStatus || initialSearch) && (
+                        <button
+                            type="button"
+                            onClick={handleReset}
+                            className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
+                        >
+                            Reset
+                        </button>
+                    )}
                 </form>
             }
         >
@@ -100,12 +141,54 @@ export default function InvoicesIndex({ invoices, pagination, status: initialSta
                         <table className="min-w-full divide-y divide-slate-100 text-sm">
                             <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                 <tr>
-                                    <th className="px-6 py-3">Invoice</th>
-                                    <th className="px-6 py-3">Customer</th>
-                                    <th className="px-6 py-3">Package</th>
-                                    <th className="px-6 py-3">Total</th>
-                                    <th className="px-6 py-3">Due Date</th>
-                                    <th className="px-6 py-3">Status</th>
+                                    <SortableTh
+                                        label="Invoice"
+                                        sortKey="invoice_number"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                        className="px-6 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Customer"
+                                        sortKey="customer_name"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                        className="px-6 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Package"
+                                        sortKey="package_name"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                        className="px-6 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Total"
+                                        sortKey="total_amount"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                        className="px-6 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Due Date"
+                                        sortKey="due_date"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                        className="px-6 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Status"
+                                        sortKey="status"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                        className="px-6 py-3"
+                                    />
                                     <th className="px-6 py-3">Smart Payment Link</th>
                                     <th className="px-6 py-3 text-right">Action</th>
                                 </tr>
@@ -166,7 +249,11 @@ export default function InvoicesIndex({ invoices, pagination, status: initialSta
                         </table>
                     </div>
                     <div className="px-5 py-3 border-t border-slate-100">
-                        <Pagination meta={pagination} baseUrl="/admin/invoices" params={{ status, search }} />
+                        <Pagination
+                            meta={pagination}
+                            baseUrl="/admin/invoices"
+                            params={{ status: initialStatus, search: initialSearch, sort: activeSort, dir: activeDir }}
+                        />
                     </div>
                 </div>
             )}

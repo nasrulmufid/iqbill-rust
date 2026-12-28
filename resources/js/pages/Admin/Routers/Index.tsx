@@ -1,7 +1,8 @@
 import { Link, router, useForm } from '@inertiajs/react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
+import { SortableTh, ipv4ToNumber, useClientSort } from '../../../components/SortableTable';
 import AppLayout from '../../../layouts/AppLayout';
 
 type RouterRow = {
@@ -59,11 +60,74 @@ const EMPTY_FORM = {
     is_active: true,
 };
 
+const ROUTER_SORT_ACCESSORS = {
+    name: (r: RouterRow) => r.name,
+    host: (r: RouterRow) => {
+        const ip = ipv4ToNumber(r.host);
+        return ip >= 0 ? ip : r.host;
+    },
+    firewall: (r: RouterRow) => r.isolir_address_list,
+};
+
+const PENDING_SORT_ACCESSORS = {
+    customer: (s: PendingSubRow) => s.customer_name,
+    router: (s: PendingSubRow) => s.router_name,
+    action: (s: PendingSubRow) => s.pending_action ?? s.sync_status,
+    error: (s: PendingSubRow) => s.last_error,
+};
+
 export default function RoutersIndex({ routers, pending_subscriptions = [] }: Props) {
     const [editing, setEditing] = useState<RouterRow | null>(null);
     const [showForm, setShowForm] = useState(false);
+    const [routerSearch, setRouterSearch] = useState('');
+    const [routerStatusFilter, setRouterStatusFilter] = useState<'all' | 'online' | 'offline' | 'inactive'>('all');
+    const [pendingSearch, setPendingSearch] = useState('');
 
     const form = useForm({ ...EMPTY_FORM });
+
+    const filteredRouters = useMemo(() => {
+        const q = routerSearch.trim().toLowerCase();
+        return routers.filter((r) => {
+            if (routerStatusFilter === 'online' && !r.is_reachable) return false;
+            if (routerStatusFilter === 'offline' && r.is_reachable) return false;
+            if (routerStatusFilter === 'inactive' && r.is_active) return false;
+            if (!q) return true;
+            return (
+                r.name.toLowerCase().includes(q) ||
+                r.host.toLowerCase().includes(q) ||
+                r.ros_version_type.toLowerCase().includes(q) ||
+                (r.ros_version ?? '').toLowerCase().includes(q) ||
+                r.isolir_address_list.toLowerCase().includes(q)
+            );
+        });
+    }, [routers, routerSearch, routerStatusFilter]);
+
+    const {
+        sortedItems: sortedRouters,
+        sortKey: routerSortKey,
+        sortDir: routerSortDir,
+        toggleSort: toggleRouterSort,
+    } = useClientSort(filteredRouters, ROUTER_SORT_ACCESSORS);
+
+    const filteredPending = useMemo(() => {
+        const q = pendingSearch.trim().toLowerCase();
+        if (!q) return pending_subscriptions;
+        return pending_subscriptions.filter(
+            (s) =>
+                s.customer_name.toLowerCase().includes(q) ||
+                s.service_username.toLowerCase().includes(q) ||
+                s.router_name.toLowerCase().includes(q) ||
+                (s.pending_action ?? s.sync_status).toLowerCase().includes(q) ||
+                (s.last_error ?? '').toLowerCase().includes(q),
+        );
+    }, [pending_subscriptions, pendingSearch]);
+
+    const {
+        sortedItems: sortedPending,
+        sortKey: pendingSortKey,
+        sortDir: pendingSortDir,
+        toggleSort: togglePendingSort,
+    } = useClientSort(filteredPending, PENDING_SORT_ACCESSORS);
 
     const openCreate = () => {
         setEditing(null);
@@ -161,18 +225,60 @@ export default function RoutersIndex({ routers, pending_subscriptions = [] }: Pr
             }
         >
             <div className="space-y-6">
-                {routers.length === 0 ? (
-                    <EmptyState
-                        title="No MikroTik routers configured"
-                        description="Add your first RouterOS v6 or v7 router to manage PPPoE secrets, firewall isolation, and backups."
-                        action={
+                {routers.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                        <input
+                            type="search"
+                            value={routerSearch}
+                            onChange={(e) => setRouterSearch(e.target.value)}
+                            placeholder="Filter router name, host IP, ROS version, or address list..."
+                            className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
+                        />
+                        <select
+                            value={routerStatusFilter}
+                            onChange={(e) =>
+                                setRouterStatusFilter(e.target.value as 'all' | 'online' | 'offline' | 'inactive')
+                            }
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
+                        >
+                            <option value="all">All Statuses</option>
+                            <option value="online">Online</option>
+                            <option value="offline">Offline</option>
+                            <option value="inactive">Inactive</option>
+                        </select>
+                        {(routerSearch || routerStatusFilter !== 'all') && (
                             <button
                                 type="button"
-                                onClick={openCreate}
-                                className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+                                onClick={() => {
+                                    setRouterSearch('');
+                                    setRouterStatusFilter('all');
+                                }}
+                                className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
                             >
-                                + Add Router
+                                Reset
                             </button>
+                        )}
+                    </div>
+                )}
+
+                {sortedRouters.length === 0 ? (
+                    <EmptyState
+                        title={routers.length === 0 ? 'No MikroTik routers configured' : 'No matching routers'}
+                        description={
+                            routers.length === 0
+                                ? 'Add your first RouterOS v6 or v7 router to manage PPPoE secrets, firewall isolation, and backups.'
+                                : 'Adjust your search keyword or status filter.'
+                        }
+                        action={
+                            routers.length === 0 ? (
+                                <button
+                                    type="button"
+                                    onClick={openCreate}
+                                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+                                >
+                                    + Add Router
+                                </button>
+                            ) : undefined
                         }
                     />
                 ) : (
@@ -181,14 +287,32 @@ export default function RoutersIndex({ routers, pending_subscriptions = [] }: Pr
                             <table className="min-w-full divide-y divide-slate-100 text-sm">
                                 <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                     <tr>
-                                        <th className="px-5 py-3.5">Router &amp; Version</th>
-                                        <th className="px-5 py-3.5">Address &amp; Ports</th>
-                                        <th className="px-5 py-3.5">Firewall / List</th>
+                                        <SortableTh
+                                            label="Router & Version"
+                                            sortKey="name"
+                                            activeKey={routerSortKey}
+                                            direction={routerSortDir}
+                                            onSort={toggleRouterSort}
+                                        />
+                                        <SortableTh
+                                            label="Address & Ports"
+                                            sortKey="host"
+                                            activeKey={routerSortKey}
+                                            direction={routerSortDir}
+                                            onSort={toggleRouterSort}
+                                        />
+                                        <SortableTh
+                                            label="Firewall / List"
+                                            sortKey="firewall"
+                                            activeKey={routerSortKey}
+                                            direction={routerSortDir}
+                                            onSort={toggleRouterSort}
+                                        />
                                         <th className="px-5 py-3.5 text-right">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
-                                    {routers.map((r) => {
+                                    {sortedRouters.map((r) => {
                                         const activePort = r.ros_version_type === 'v7' ? r.rest_port : r.api_port;
                                         return (
                                             <tr key={r.id} className="hover:bg-slate-50/70">
@@ -335,27 +459,64 @@ export default function RoutersIndex({ routers, pending_subscriptions = [] }: Pr
                                     minutes by the scheduler).
                                 </p>
                             </div>
-                            <button
-                                type="button"
-                                onClick={() => router.post('/admin/mikrotik/reconcile-pending')}
-                                className="rounded-xl bg-amber-600 hover:bg-amber-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
-                            >
-                                Reconcile All Now
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                    type="search"
+                                    value={pendingSearch}
+                                    onChange={(e) => setPendingSearch(e.target.value)}
+                                    placeholder="Filter pending queue..."
+                                    className="rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs text-slate-900"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => router.post('/admin/mikrotik/reconcile-pending')}
+                                    className="rounded-xl bg-amber-600 hover:bg-amber-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                                >
+                                    Reconcile All Now
+                                </button>
+                            </div>
                         </div>
                         <div className="overflow-x-auto">
                             <table className="min-w-full divide-y divide-slate-100 text-xs">
                                 <thead className="bg-slate-50 text-left uppercase tracking-wider text-slate-500">
                                     <tr>
-                                        <th className="px-5 py-3">Customer</th>
-                                        <th className="px-5 py-3">Router</th>
-                                        <th className="px-5 py-3">Pending Action</th>
-                                        <th className="px-5 py-3">Last Error</th>
+                                        <SortableTh
+                                            label="Customer"
+                                            sortKey="customer"
+                                            activeKey={pendingSortKey}
+                                            direction={pendingSortDir}
+                                            onSort={togglePendingSort}
+                                            className="px-5 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Router"
+                                            sortKey="router"
+                                            activeKey={pendingSortKey}
+                                            direction={pendingSortDir}
+                                            onSort={togglePendingSort}
+                                            className="px-5 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Pending Action"
+                                            sortKey="action"
+                                            activeKey={pendingSortKey}
+                                            direction={pendingSortDir}
+                                            onSort={togglePendingSort}
+                                            className="px-5 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Last Error"
+                                            sortKey="error"
+                                            activeKey={pendingSortKey}
+                                            direction={pendingSortDir}
+                                            onSort={togglePendingSort}
+                                            className="px-5 py-3"
+                                        />
                                         <th className="px-5 py-3 text-right">Action</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
-                                    {pending_subscriptions.map((s) => (
+                                    {sortedPending.map((s) => (
                                         <tr key={s.id} className="hover:bg-slate-50/60">
                                             <td className="px-5 py-3">
                                                 <Link
@@ -390,6 +551,13 @@ export default function RoutersIndex({ routers, pending_subscriptions = [] }: Pr
                                             </td>
                                         </tr>
                                     ))}
+                                    {sortedPending.length === 0 && (
+                                        <tr>
+                                            <td colSpan={5} className="px-5 py-6 text-center text-slate-500">
+                                                No pending subscriptions match your filter.
+                                            </td>
+                                        </tr>
+                                    )}
                                 </tbody>
                             </table>
                         </div>

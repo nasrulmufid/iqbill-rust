@@ -8,15 +8,15 @@ use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::actions::billing;
-use crate::models::{
-    Customer, Invoice, MikrotikRouter, Package, Subscription, SubscriptionStatus,
-};
+use crate::models::{Customer, Invoice, MikrotikRouter, Package, Subscription, SubscriptionStatus};
 
 #[laravel::query]
 pub struct SubscriptionFilters {
     pub search: Option<String>,
     pub status: Option<String>,
-    pub router_id: Option<i64>,
+    pub router_id: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
     #[default = 1]
     #[validate(min_value(1))]
     pub page: u32,
@@ -102,30 +102,25 @@ struct OptionItem {
 pub async fn index(Query(filters): Query<SubscriptionFilters>) -> laravel::Result<Page> {
     let search = filters.search.unwrap_or_default().trim().to_string();
     let status_filter = filters.status.unwrap_or_default().trim().to_string();
-    let router_filter = filters.router_id;
+    let router_filter: Option<i64> = filters
+        .router_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok());
+    let (sort_key, sort_dir) = crate::http::handlers::parse_sort(
+        filters.sort.as_deref(),
+        filters.dir.as_deref(),
+        &["customer", "package", "next_billing_date", "status"],
+    );
 
-    let customers: HashMap<i64, Customer> = Customer::all()
-        .await?
-        .into_iter()
-        .map(|c| (c.id, c))
-        .collect();
-    let packages: HashMap<i64, Package> = Package::all()
-        .await?
-        .into_iter()
-        .map(|p| (p.id, p))
-        .collect();
-    let routers: HashMap<i64, MikrotikRouter> = MikrotikRouter::all()
-        .await?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
+    let customers: HashMap<i64, Customer> = Customer::all().await?.into_iter().map(|c| (c.id, c)).collect();
+    let packages: HashMap<i64, Package> = Package::all().await?.into_iter().map(|p| (p.id, p)).collect();
+    let routers: HashMap<i64, MikrotikRouter> = MikrotikRouter::all().await?.into_iter().map(|r| (r.id, r)).collect();
 
-    let mut subs = Subscription::query()
-        .order_by(Subscription::id.desc())
-        .get()
-        .await?;
+    let mut subs = Subscription::query().order_by(Subscription::id.desc()).get().await?;
 
-    if !status_filter.is_empty() {
+    if !status_filter.is_empty() && status_filter != "all" {
         subs.retain(|s| {
             serde_json::to_string(&s.status)
                 .map(|v| v.trim_matches('"') == status_filter)
@@ -142,10 +137,44 @@ pub async fn index(Query(filters): Query<SubscriptionFilters>) -> laravel::Resul
         subs.retain(|s| {
             let cust = customers.get(&s.customer_id);
             s.service_username.to_lowercase().contains(&q)
+                || s.static_ip_address
+                    .as_deref()
+                    .is_some_and(|ip| ip.to_lowercase().contains(&q))
                 || cust.is_some_and(|c| {
-                    c.full_name.to_lowercase().contains(&q)
-                        || c.customer_code.to_lowercase().contains(&q)
+                    c.full_name.to_lowercase().contains(&q) || c.customer_code.to_lowercase().contains(&q)
                 })
+        });
+    }
+
+    if !sort_key.is_empty() {
+        use crate::http::handlers::{apply_sort_dir, cmp_str_ci};
+        subs.sort_by(|a, b| {
+            let ord = match sort_key.as_str() {
+                "customer" => {
+                    let ca = customers
+                        .get(&a.customer_id)
+                        .map(|c| c.full_name.as_str())
+                        .unwrap_or("");
+                    let cb = customers
+                        .get(&b.customer_id)
+                        .map(|c| c.full_name.as_str())
+                        .unwrap_or("");
+                    cmp_str_ci(ca, cb).then_with(|| cmp_str_ci(&a.service_username, &b.service_username))
+                }
+                "package" => {
+                    let pa = packages.get(&a.package_id).map(|p| p.name.as_str()).unwrap_or("");
+                    let pb = packages.get(&b.package_id).map(|p| p.name.as_str()).unwrap_or("");
+                    cmp_str_ci(pa, pb)
+                }
+                "next_billing_date" => a.next_billing_date.cmp(&b.next_billing_date),
+                "status" => {
+                    let sa = serde_json::to_string(&a.status).unwrap_or_default();
+                    let sb = serde_json::to_string(&b.status).unwrap_or_default();
+                    sa.cmp(&sb)
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            apply_sort_dir(ord, &sort_dir).then_with(|| b.id.cmp(&a.id))
         });
     }
 
@@ -168,18 +197,12 @@ pub async fn index(Query(filters): Query<SubscriptionFilters>) -> laravel::Resul
                 id: s.id,
                 customer_id: s.customer_id,
                 customer_code: cust.map(|c| c.customer_code.clone()).unwrap_or_default(),
-                customer_name: cust
-                    .map(|c| c.full_name.clone())
-                    .unwrap_or_else(|| "-".to_string()),
+                customer_name: cust.map(|c| c.full_name.clone()).unwrap_or_else(|| "-".to_string()),
                 package_id: s.package_id,
-                package_name: pkg
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "-".to_string()),
+                package_name: pkg.map(|p| p.name.clone()).unwrap_or_else(|| "-".to_string()),
                 package_price: pkg.map(|p| p.price.to_string()).unwrap_or_default(),
                 mikrotik_router_id: s.mikrotik_router_id,
-                router_name: router
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| "-".to_string()),
+                router_name: router.map(|r| r.name.clone()).unwrap_or_else(|| "-".to_string()),
                 service_username: s.service_username,
                 static_ip_address: s.static_ip_address,
                 isolir_profile_name: s.isolir_profile_name,
@@ -236,6 +259,8 @@ pub async fn index(Query(filters): Query<SubscriptionFilters>) -> laravel::Resul
                 "search": search,
                 "status": status_filter,
                 "router_id": router_filter,
+                "sort": sort_key,
+                "dir": sort_dir,
             }),
             customers => customer_opts,
             packages => package_opts,
@@ -266,8 +291,7 @@ pub async fn store(Valid(form): Valid<StoreSubscriptionForm>) -> laravel::Result
         invalid!(service_username => "PPPoE service username is already in use.");
     }
 
-    let validated_ip =
-        billing::assert_static_ip_available(form.static_ip_address.as_deref(), None).await?;
+    let validated_ip = billing::assert_static_ip_available(form.static_ip_address.as_deref(), None).await?;
 
     let isolir_day = form.isolir_day.map(|d| d.clamp(1, 31));
     let activated_at = if form.status == SubscriptionStatus::Active {
@@ -320,11 +344,8 @@ pub async fn update(
         invalid!(service_username => "PPPoE service username is already in use.");
     }
 
-    let validated_ip = billing::assert_static_ip_available(
-        form.static_ip_address.as_deref(),
-        Some(subscription.id),
-    )
-    .await?;
+    let validated_ip =
+        billing::assert_static_ip_available(form.static_ip_address.as_deref(), Some(subscription.id)).await?;
 
     let password_update = clean_opt(form.service_password);
     let isolir_day = form.isolir_day.map(|d| d.clamp(1, 31));
@@ -361,10 +382,7 @@ pub async fn destroy(subscription: Subscription) -> laravel::Result<Redirect> {
         .await?;
 
     if has_invoices {
-        inertia::flash(
-            "error",
-            "Cannot delete subscription because it already has invoices.",
-        )?;
+        inertia::flash("error", "Cannot delete subscription because it already has invoices.")?;
         return Ok(redirect!(index));
     }
 
@@ -374,7 +392,5 @@ pub async fn destroy(subscription: Subscription) -> laravel::Result<Redirect> {
 }
 
 fn clean_opt(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }

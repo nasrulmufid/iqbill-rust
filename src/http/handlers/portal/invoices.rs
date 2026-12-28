@@ -7,14 +7,16 @@ use laravel::prelude::*;
 use serde::Serialize;
 
 use crate::models::{
-    CompanySetting, Customer, Invoice, InvoicePolicy, InvoiceStatus, Package, Payment,
-    PaymentStatus, Subscription, User,
+    CompanySetting, Customer, Invoice, InvoicePolicy, InvoiceStatus, Package, Payment, PaymentStatus, Subscription,
+    User,
 };
 
 #[laravel::query]
 pub struct PortalInvoiceFilters {
     pub status: Option<String>,
     pub search: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
     #[default = 1]
     #[validate(min_value(1))]
     pub page: u32,
@@ -39,104 +41,147 @@ pub async fn index(
 ) -> laravel::Result<Page> {
     let status_filter = filters.status.unwrap_or_default().trim().to_string();
     let search = filters.search.unwrap_or_default().trim().to_string();
+    let (sort_key, sort_dir) = crate::http::handlers::parse_sort(
+        filters.sort.as_deref(),
+        filters.dir.as_deref(),
+        &[
+            "invoice_number",
+            "package_name",
+            "billing_period_start",
+            "due_date",
+            "total_amount",
+            "status",
+        ],
+    );
 
-    let customer = Customer::query()
-        .filter(Customer::user_id.eq(user.id))
-        .first()
-        .await?;
+    let customer = Customer::query().filter(Customer::user_id.eq(user.id)).first().await?;
 
-    let (rows, unpaid_amount, paid_amount, total_invoices, total, page, last_page) =
-        if let Some(ref cust) = customer {
-            let subs: HashMap<i64, Subscription> = Subscription::query()
-                .filter(Subscription::customer_id.eq(cust.id))
-                .get()
-                .await?
-                .into_iter()
-                .map(|s| (s.id, s))
-                .collect();
-            let packages: HashMap<i64, Package> = Package::all()
-                .await?
-                .into_iter()
-                .map(|p| (p.id, p))
-                .collect();
+    let (rows, unpaid_amount, paid_amount, total_invoices, total, page, last_page) = if let Some(ref cust) = customer {
+        let subs: HashMap<i64, Subscription> = Subscription::query()
+            .filter(Subscription::customer_id.eq(cust.id))
+            .get()
+            .await?
+            .into_iter()
+            .map(|s| (s.id, s))
+            .collect();
+        let packages: HashMap<i64, Package> = Package::all().await?.into_iter().map(|p| (p.id, p)).collect();
 
-            let all_invoices = Invoice::query()
-                .filter(Invoice::customer_id.eq(cust.id))
-                .order_by(Invoice::id.desc())
-                .get()
-                .await?;
+        let all_invoices = Invoice::query()
+            .filter(Invoice::customer_id.eq(cust.id))
+            .order_by(Invoice::id.desc())
+            .get()
+            .await?;
 
-            let total_invoices = all_invoices.len();
-            let mut unpaid_amount = Decimal::from(0);
-            let mut paid_amount = Decimal::from(0);
-            for inv in &all_invoices {
-                match inv.status {
-                    InvoiceStatus::Unpaid | InvoiceStatus::Overdue => {
-                        unpaid_amount += inv.total_amount.clone();
-                    }
-                    InvoiceStatus::Paid => {
-                        paid_amount += inv.total_amount.clone();
-                    }
-                    InvoiceStatus::Cancelled => {}
+        let total_invoices = all_invoices.len();
+        let mut unpaid_amount = Decimal::from(0);
+        let mut paid_amount = Decimal::from(0);
+        for inv in &all_invoices {
+            match inv.status {
+                InvoiceStatus::Unpaid | InvoiceStatus::Overdue => {
+                    unpaid_amount += inv.total_amount.clone();
                 }
+                InvoiceStatus::Paid => {
+                    paid_amount += inv.total_amount.clone();
+                }
+                InvoiceStatus::Cancelled => {}
             }
+        }
 
-            let mut filtered = all_invoices;
-            if !status_filter.is_empty() {
-                filtered.retain(|inv| {
-                    serde_json::to_string(&inv.status)
-                        .map(|v| v.trim_matches('"') == status_filter)
-                        .unwrap_or(false)
-                });
-            }
-            if !search.is_empty() {
-                let q = search.to_lowercase();
-                filtered.retain(|inv| inv.invoice_number.to_lowercase().contains(&q));
-            }
+        let mut filtered = all_invoices;
+        if !status_filter.is_empty() {
+            filtered.retain(|inv| {
+                serde_json::to_string(&inv.status)
+                    .map(|v| v.trim_matches('"') == status_filter)
+                    .unwrap_or(false)
+            });
+        }
+        if !search.is_empty() {
+            let q = search.to_lowercase();
+            filtered.retain(|inv| {
+                let pkg_name = subs
+                    .get(&inv.subscription_id)
+                    .and_then(|s| packages.get(&s.package_id))
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("");
+                inv.invoice_number.to_lowercase().contains(&q) || pkg_name.to_lowercase().contains(&q)
+            });
+        }
 
-            let total = filtered.len();
-            let per_page: usize = 12;
-            let last_page = total.div_ceil(per_page).max(1);
-            let page = (filters.page as usize).clamp(1, last_page);
-            let start = (page - 1) * per_page;
-
-            let rows: Vec<PortalInvoiceRow> = filtered
-                .into_iter()
-                .skip(start)
-                .take(per_page)
-                .map(|inv| {
-                    let pkg_name = subs
-                        .get(&inv.subscription_id)
-                        .and_then(|s| packages.get(&s.package_id))
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "Internet".to_string());
-
-                    PortalInvoiceRow {
-                        id: inv.id,
-                        invoice_number: inv.invoice_number,
-                        package_name: pkg_name,
-                        billing_period_start: inv.billing_period_start.to_string(),
-                        billing_period_end: inv.billing_period_end.to_string(),
-                        total_amount: inv.total_amount.to_string(),
-                        status: inv.status,
-                        due_date: inv.due_date.to_string(),
-                        paid_at: inv.paid_at.map(|t| t.to_string()),
+        if !sort_key.is_empty() {
+            use crate::http::handlers::{apply_sort_dir, cmp_str_ci};
+            filtered.sort_by(|a, b| {
+                let ord = match sort_key.as_str() {
+                    "invoice_number" => cmp_str_ci(&a.invoice_number, &b.invoice_number),
+                    "package_name" => {
+                        let pa = subs
+                            .get(&a.subscription_id)
+                            .and_then(|s| packages.get(&s.package_id))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Internet");
+                        let pb = subs
+                            .get(&b.subscription_id)
+                            .and_then(|s| packages.get(&s.package_id))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Internet");
+                        cmp_str_ci(pa, pb)
                     }
-                })
-                .collect();
+                    "billing_period_start" => a.billing_period_start.cmp(&b.billing_period_start),
+                    "due_date" => a.due_date.cmp(&b.due_date),
+                    "total_amount" => a.total_amount.cmp(&b.total_amount),
+                    "status" => {
+                        let sa = serde_json::to_string(&a.status).unwrap_or_default();
+                        let sb = serde_json::to_string(&b.status).unwrap_or_default();
+                        sa.cmp(&sb)
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                };
+                apply_sort_dir(ord, &sort_dir).then_with(|| b.id.cmp(&a.id))
+            });
+        }
 
-            (
-                rows,
-                unpaid_amount.to_string(),
-                paid_amount.to_string(),
-                total_invoices,
-                total,
-                page,
-                last_page,
-            )
-        } else {
-            (Vec::new(), "0".to_string(), "0".to_string(), 0, 0, 1, 1)
-        };
+        let total = filtered.len();
+        let per_page: usize = 12;
+        let last_page = total.div_ceil(per_page).max(1);
+        let page = (filters.page as usize).clamp(1, last_page);
+        let start = (page - 1) * per_page;
+
+        let rows: Vec<PortalInvoiceRow> = filtered
+            .into_iter()
+            .skip(start)
+            .take(per_page)
+            .map(|inv| {
+                let pkg_name = subs
+                    .get(&inv.subscription_id)
+                    .and_then(|s| packages.get(&s.package_id))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Internet".to_string());
+
+                PortalInvoiceRow {
+                    id: inv.id,
+                    invoice_number: inv.invoice_number,
+                    package_name: pkg_name,
+                    billing_period_start: inv.billing_period_start.to_string(),
+                    billing_period_end: inv.billing_period_end.to_string(),
+                    total_amount: inv.total_amount.to_string(),
+                    status: inv.status,
+                    due_date: inv.due_date.to_string(),
+                    paid_at: inv.paid_at.map(|t| t.to_string()),
+                }
+            })
+            .collect();
+
+        (
+            rows,
+            unpaid_amount.to_string(),
+            paid_amount.to_string(),
+            total_invoices,
+            total,
+            page,
+            last_page,
+        )
+    } else {
+        (Vec::new(), "0".to_string(), "0".to_string(), 0, 0, 1, 1)
+    };
 
     Ok(inertia::render(
         "Portal/Invoices/Index",
@@ -155,14 +200,13 @@ pub async fn index(
             }),
             status => status_filter,
             search => search,
+            sort => sort_key,
+            dir => sort_dir,
         },
     ))
 }
 
-pub async fn show(
-    Authenticated(user): Authenticated<User>,
-    invoice: Invoice,
-) -> laravel::Result<Page> {
+pub async fn show(Authenticated(user): Authenticated<User>, invoice: Invoice) -> laravel::Result<Page> {
     user.authorize(InvoicePolicy::view, &invoice).await?;
 
     let customer = Customer::find_or_fail(invoice.customer_id).await?;
@@ -196,9 +240,7 @@ pub async fn show(
         .await?;
 
     let active_payment = all_payments.iter().find(|p| {
-        p.status == PaymentStatus::Pending
-            && p.qris_expires_at
-                .is_none_or(|exp| exp > laravel::now().timestamp())
+        p.status == PaymentStatus::Pending && p.qris_expires_at.is_none_or(|exp| exp > laravel::now().timestamp())
     });
     let primary_payment = active_payment.or_else(|| all_payments.first());
 

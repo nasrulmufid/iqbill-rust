@@ -4,6 +4,7 @@ import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
 import PppoeIpInput, { type IpCheckStatus } from '../../../components/PppoeIpInput';
+import { SortableTh, nextSortDirection } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -33,7 +34,7 @@ type OptionItem = { id: number; label: string };
 type Props = {
     subscriptions: SubscriptionRow[];
     pagination: PaginationMeta;
-    filters: { search: string; status: string; router_id: number | null };
+    filters: { search: string; status: string; router_id: number | null; sort?: string; dir?: string };
     customers: OptionItem[];
     packages: OptionItem[];
     routers: OptionItem[];
@@ -65,7 +66,10 @@ export default function SubscriptionsIndex({
     routers,
 }: Props) {
     const [search, setSearch] = useState(filters.search);
-    const [status, setStatus] = useState(filters.status);
+    const [status, setStatus] = useState(filters.status || 'all');
+    const [routerId, setRouterId] = useState(filters.router_id ? String(filters.router_id) : '');
+    const activeSort = filters.sort ?? '';
+    const activeDir = filters.dir ?? '';
     const [showForm, setShowForm] = useState(false);
     const [editing, setEditing] = useState<SubscriptionRow | null>(null);
     const [activeModalSub, setActiveModalSub] = useState<SubscriptionRow | null>(null);
@@ -88,9 +92,39 @@ export default function SubscriptionsIndex({
         status: 'active',
     });
 
+    const visit = (next: { search?: string; status?: string; router_id?: string; sort?: string; dir?: string }) => {
+        const params: Record<string, string> = {};
+        if (next.search) params.search = next.search;
+        if (next.status && next.status !== 'all') params.status = next.status;
+        if (next.router_id) params.router_id = next.router_id;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/admin/subscriptions', params, { preserveState: true, replace: true });
+    };
+
     const applyFilter = (e: FormEvent) => {
         e.preventDefault();
-        router.get('/admin/subscriptions', { search, status }, { preserveState: true, replace: true });
+        visit({ search, status, router_id: routerId, sort: activeSort, dir: activeDir });
+    };
+
+    const resetFilter = () => {
+        setSearch('');
+        setStatus('all');
+        setRouterId('');
+        router.get('/admin/subscriptions', {}, { preserveState: true, replace: true });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visit({
+            search: filters.search,
+            status: filters.status,
+            router_id: filters.router_id ? String(filters.router_id) : '',
+            sort: key,
+            dir: nextDir,
+        });
     };
 
     const openCreate = () => {
@@ -216,7 +250,7 @@ export default function SubscriptionsIndex({
                         type="search"
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Search customer name, code, or PPPoE username..."
+                        placeholder="Search customer name, code, PPPoE username, or IP..."
                         className="flex-1 min-w-[220px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
                     />
                     <select
@@ -231,12 +265,33 @@ export default function SubscriptionsIndex({
                         <option value="suspended">SUSPENDED</option>
                         <option value="terminated">TERMINATED</option>
                     </select>
+                    <select
+                        value={routerId}
+                        onChange={(e) => setRouterId(e.target.value)}
+                        className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-800"
+                    >
+                        <option value="">All Routers</option>
+                        {routers.map((r) => (
+                            <option key={r.id} value={String(r.id)}>
+                                {r.label}
+                            </option>
+                        ))}
+                    </select>
                     <button
                         type="submit"
                         className="rounded-xl bg-slate-800 hover:bg-slate-900 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
                     >
                         Filter
                     </button>
+                    {(filters.search || (filters.status && filters.status !== 'all') || filters.router_id) && (
+                        <button
+                            type="button"
+                            onClick={resetFilter}
+                            className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
+                        >
+                            Reset
+                        </button>
+                    )}
                 </form>
 
                 {/* Subscriptions Table */}
@@ -259,10 +314,34 @@ export default function SubscriptionsIndex({
                             <table className="min-w-full divide-y divide-slate-100 text-sm">
                                 <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                     <tr>
-                                        <th className="px-5 py-3.5">Customer &amp; PPPoE</th>
-                                        <th className="px-5 py-3.5">Router &amp; Package</th>
-                                        <th className="px-5 py-3.5">Isolation &amp; Cycle</th>
-                                        <th className="px-5 py-3.5">Status</th>
+                                        <SortableTh
+                                            label="Customer & PPPoE"
+                                            sortKey="customer"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                        />
+                                        <SortableTh
+                                            label="Router & Package"
+                                            sortKey="package"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                        />
+                                        <SortableTh
+                                            label="Isolation & Cycle"
+                                            sortKey="next_billing_date"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                        />
+                                        <SortableTh
+                                            label="Status"
+                                            sortKey="status"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                        />
                                         <th className="px-5 py-3.5 text-right">Actions</th>
                                     </tr>
                                 </thead>
@@ -386,7 +465,17 @@ export default function SubscriptionsIndex({
                             </table>
                         </div>
                         <div className="px-5 py-3 border-t border-slate-100">
-                            <Pagination meta={pagination} baseUrl="/admin/subscriptions" params={{ search, status }} />
+                            <Pagination
+                                meta={pagination}
+                                baseUrl="/admin/subscriptions"
+                                params={{
+                                    search: filters.search,
+                                    status: filters.status,
+                                    router_id: filters.router_id ?? undefined,
+                                    sort: activeSort,
+                                    dir: activeDir,
+                                }}
+                            />
                         </div>
                     </div>
                 )}

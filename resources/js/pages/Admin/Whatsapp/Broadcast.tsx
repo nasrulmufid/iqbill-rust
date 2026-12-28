@@ -1,6 +1,7 @@
 import { Link, useForm } from '@inertiajs/react';
 import { type FormEvent, useMemo, useRef, useState } from 'react';
 import Modal from '../../../components/Modal';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -63,6 +64,21 @@ function renderBubble(raw: string, companyName: string, sampleName: string): str
         .replaceAll('\n', '<br />');
 }
 
+const BROADCAST_SORT_ACCESSORS = {
+    title: (b: BroadcastRow) => b.title ?? `Broadcast #${b.id}`,
+    segment: (b: BroadcastRow) => b.target_segment,
+    progress: (b: BroadcastRow) => b.sent_count,
+    status: (b: BroadcastRow) => b.status,
+    created_at: (b: BroadcastRow) => b.created_at,
+};
+
+const DELIVERY_LOG_SORT_ACCESSORS = {
+    customer: (r: DeliveryLogRow) => r.customer_name,
+    phone: (r: DeliveryLogRow) => r.recipient_phone,
+    status: (r: DeliveryLogRow) => r.delivery_status,
+    response: (r: DeliveryLogRow) => r.gateway_response,
+};
+
 export default function WhatsappBroadcast({
     broadcasts,
     routers = [],
@@ -84,6 +100,50 @@ export default function WhatsappBroadcast({
     const [logModalBc, setLogModalBc] = useState<BroadcastRow | null>(null);
     const [deliveryLogs, setDeliveryLogs] = useState<DeliveryLogRow[]>([]);
     const [loadingLogs, setLoadingLogs] = useState(false);
+    const [historySearch, setHistorySearch] = useState('');
+    const [historyStatus, setHistoryStatus] = useState('');
+    const [logSearch, setLogSearch] = useState('');
+    const [logStatus, setLogStatus] = useState('');
+
+    const filteredBroadcasts = useMemo(() => {
+        const q = historySearch.trim().toLowerCase();
+        return broadcasts.filter((b) => {
+            if (historyStatus && b.status !== historyStatus) return false;
+            if (!q) return true;
+            return (
+                (b.title ?? `Broadcast #${b.id}`).toLowerCase().includes(q) ||
+                b.target_segment.toLowerCase().includes(q) ||
+                b.status.toLowerCase().includes(q)
+            );
+        });
+    }, [broadcasts, historySearch, historyStatus]);
+
+    const {
+        sortedItems: sortedBroadcasts,
+        sortKey: bcSortKey,
+        sortDir: bcSortDir,
+        toggleSort: toggleBcSort,
+    } = useClientSort(filteredBroadcasts, BROADCAST_SORT_ACCESSORS);
+
+    const filteredDeliveryLogs = useMemo(() => {
+        const q = logSearch.trim().toLowerCase();
+        return deliveryLogs.filter((row) => {
+            if (logStatus && row.delivery_status !== logStatus) return false;
+            if (!q) return true;
+            return (
+                row.customer_name.toLowerCase().includes(q) ||
+                row.recipient_phone.toLowerCase().includes(q) ||
+                (row.gateway_response ?? '').toLowerCase().includes(q)
+            );
+        });
+    }, [deliveryLogs, logSearch, logStatus]);
+
+    const {
+        sortedItems: sortedDeliveryLogs,
+        sortKey: logSortKey,
+        sortDir: logSortDir,
+        toggleSort: toggleLogSort,
+    } = useClientSort(filteredDeliveryLogs, DELIVERY_LOG_SORT_ACCESSORS);
 
     const form = useForm({
         title: '',
@@ -471,22 +531,77 @@ export default function WhatsappBroadcast({
 
             {/* Broadcast History with Progress Bars & Delivery Log Modal */}
             <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
-                <div className="border-b border-slate-100 px-5 py-3.5">
+                <div className="border-b border-slate-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-sm font-bold text-slate-900">Broadcast History</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <input
+                            type="search"
+                            value={historySearch}
+                            onChange={(e) => setHistorySearch(e.target.value)}
+                            placeholder="Filter campaign or segment..."
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-1 text-xs text-slate-900"
+                        />
+                        <select
+                            value={historyStatus}
+                            onChange={(e) => setHistoryStatus(e.target.value)}
+                            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                        >
+                            <option value="">All Statuses</option>
+                            <option value="queued">Queued</option>
+                            <option value="processing">Processing</option>
+                            <option value="completed">Completed</option>
+                            <option value="failed">Failed</option>
+                        </select>
+                    </div>
                 </div>
                 <table className="min-w-full divide-y divide-slate-100 text-xs">
                     <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
                         <tr>
-                            <th className="px-4 py-3">Campaign</th>
-                            <th className="px-4 py-3">Segment</th>
-                            <th className="px-4 py-3">Delivery Progress</th>
-                            <th className="px-4 py-3">Status</th>
-                            <th className="px-4 py-3">Created</th>
+                            <SortableTh
+                                label="Campaign"
+                                sortKey="title"
+                                activeKey={bcSortKey}
+                                direction={bcSortDir}
+                                onSort={toggleBcSort}
+                                className="px-4 py-3"
+                            />
+                            <SortableTh
+                                label="Segment"
+                                sortKey="segment"
+                                activeKey={bcSortKey}
+                                direction={bcSortDir}
+                                onSort={toggleBcSort}
+                                className="px-4 py-3"
+                            />
+                            <SortableTh
+                                label="Delivery Progress"
+                                sortKey="progress"
+                                activeKey={bcSortKey}
+                                direction={bcSortDir}
+                                onSort={toggleBcSort}
+                                className="px-4 py-3"
+                            />
+                            <SortableTh
+                                label="Status"
+                                sortKey="status"
+                                activeKey={bcSortKey}
+                                direction={bcSortDir}
+                                onSort={toggleBcSort}
+                                className="px-4 py-3"
+                            />
+                            <SortableTh
+                                label="Created"
+                                sortKey="created_at"
+                                activeKey={bcSortKey}
+                                direction={bcSortDir}
+                                onSort={toggleBcSort}
+                                className="px-4 py-3"
+                            />
                             <th className="px-4 py-3 text-right">Logs</th>
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                        {broadcasts.map((b) => {
+                        {sortedBroadcasts.map((b) => {
                             const pct =
                                 b.total_recipients > 0
                                     ? Math.round(((b.sent_count + b.failed_count) / b.total_recipients) * 100)
@@ -527,10 +642,12 @@ export default function WhatsappBroadcast({
                                 </tr>
                             );
                         })}
-                        {broadcasts.length === 0 && (
+                        {sortedBroadcasts.length === 0 && (
                             <tr>
                                 <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                                    No broadcast campaigns sent yet.
+                                    {broadcasts.length === 0
+                                        ? 'No broadcast campaigns sent yet.'
+                                        : 'No broadcast campaigns match your filter.'}
                                 </td>
                             </tr>
                         )}
@@ -540,7 +657,11 @@ export default function WhatsappBroadcast({
 
             <Modal
                 open={logModalBc !== null}
-                onClose={() => setLogModalBc(null)}
+                onClose={() => {
+                    setLogModalBc(null);
+                    setLogSearch('');
+                    setLogStatus('');
+                }}
                 title={logModalBc ? `Delivery Logs: ${logModalBc.title ?? `Broadcast #${logModalBc.id}`}` : ''}
                 maxWidth="3xl"
             >
@@ -549,31 +670,91 @@ export default function WhatsappBroadcast({
                 ) : deliveryLogs.length === 0 ? (
                     <p className="py-6 text-center text-xs text-slate-500">No per-recipient delivery logs found.</p>
                 ) : (
-                    <div className="overflow-x-auto">
-                        <table className="min-w-full divide-y divide-slate-100 text-xs">
-                            <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
-                                <tr>
-                                    <th className="px-3 py-2">Customer</th>
-                                    <th className="px-3 py-2">Phone</th>
-                                    <th className="px-3 py-2">Status</th>
-                                    <th className="px-3 py-2">Gateway Response</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                                {deliveryLogs.map((row) => (
-                                    <tr key={row.id}>
-                                        <td className="px-3 py-2 font-semibold text-slate-900">{row.customer_name}</td>
-                                        <td className="px-3 py-2 font-mono text-slate-600">{row.recipient_phone}</td>
-                                        <td className="px-3 py-2">
-                                            <StatusBadge status={row.delivery_status} />
-                                        </td>
-                                        <td className="px-3 py-2 font-mono text-[11px] text-slate-500 max-w-xs truncate">
-                                            {row.gateway_response ?? '-'}
-                                        </td>
+                    <div className="space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <input
+                                type="search"
+                                value={logSearch}
+                                onChange={(e) => setLogSearch(e.target.value)}
+                                placeholder="Filter customer, phone, or response..."
+                                className="flex-1 min-w-[180px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900"
+                            />
+                            <select
+                                value={logStatus}
+                                onChange={(e) => setLogStatus(e.target.value)}
+                                className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                            >
+                                <option value="">All Statuses</option>
+                                <option value="sent">Sent</option>
+                                <option value="failed">Failed</option>
+                                <option value="pending">Pending</option>
+                            </select>
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="min-w-full divide-y divide-slate-100 text-xs">
+                                <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
+                                    <tr>
+                                        <SortableTh
+                                            label="Customer"
+                                            sortKey="customer"
+                                            activeKey={logSortKey}
+                                            direction={logSortDir}
+                                            onSort={toggleLogSort}
+                                            className="px-3 py-2"
+                                        />
+                                        <SortableTh
+                                            label="Phone"
+                                            sortKey="phone"
+                                            activeKey={logSortKey}
+                                            direction={logSortDir}
+                                            onSort={toggleLogSort}
+                                            className="px-3 py-2"
+                                        />
+                                        <SortableTh
+                                            label="Status"
+                                            sortKey="status"
+                                            activeKey={logSortKey}
+                                            direction={logSortDir}
+                                            onSort={toggleLogSort}
+                                            className="px-3 py-2"
+                                        />
+                                        <SortableTh
+                                            label="Gateway Response"
+                                            sortKey="response"
+                                            activeKey={logSortKey}
+                                            direction={logSortDir}
+                                            onSort={toggleLogSort}
+                                            className="px-3 py-2"
+                                        />
                                     </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                    {sortedDeliveryLogs.map((row) => (
+                                        <tr key={row.id} className="hover:bg-slate-50/70">
+                                            <td className="px-3 py-2 font-semibold text-slate-900">
+                                                {row.customer_name}
+                                            </td>
+                                            <td className="px-3 py-2 font-mono text-slate-600">
+                                                {row.recipient_phone}
+                                            </td>
+                                            <td className="px-3 py-2">
+                                                <StatusBadge status={row.delivery_status} />
+                                            </td>
+                                            <td className="px-3 py-2 font-mono text-[11px] text-slate-500 max-w-xs truncate">
+                                                {row.gateway_response ?? '-'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                    {sortedDeliveryLogs.length === 0 && (
+                                        <tr>
+                                            <td colSpan={4} className="px-3 py-5 text-center text-slate-500">
+                                                No delivery logs match your filter.
+                                            </td>
+                                        </tr>
+                                    )}
+                                </tbody>
+                            </table>
+                        </div>
                     </div>
                 )}
             </Modal>

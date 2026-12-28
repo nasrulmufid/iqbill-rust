@@ -10,13 +10,17 @@ use serde::Serialize;
 
 use crate::actions::billing::{self, RegisterCustomerInput};
 use crate::models::{
-    AuditLog, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, PppoeUsageLog,
-    Subscription, SubscriptionStatus, Ticket, User,
+    AuditLog, Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, PppoeUsageLog, Subscription,
+    SubscriptionStatus, Ticket, User,
 };
 
 #[laravel::query]
 pub struct CustomerFilters {
     pub search: Option<String>,
+    pub status: Option<String>,
+    pub package_id: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
     #[default = 1]
     #[validate(min_value(1))]
     pub page: u32,
@@ -99,60 +103,87 @@ struct SelectOption {
     extra: Option<String>,
 }
 
+fn subscription_status_slug(status: SubscriptionStatus) -> &'static str {
+    match status {
+        SubscriptionStatus::PendingInstallation => "pending_installation",
+        SubscriptionStatus::Active => "active",
+        SubscriptionStatus::Isolated => "isolated",
+        SubscriptionStatus::Suspended => "suspended",
+        SubscriptionStatus::Terminated => "terminated",
+    }
+}
+
 pub async fn index(Query(filters): Query<CustomerFilters>) -> laravel::Result<Page> {
     let search = filters.search.unwrap_or_default().trim().to_string();
+    let status_filter = filters.status.unwrap_or_default().trim().to_string();
+    let package_filter: Option<i64> = filters
+        .package_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok());
+    let (sort_key, sort_dir) = crate::http::handlers::parse_sort(
+        filters.sort.as_deref(),
+        filters.dir.as_deref(),
+        &["name", "contact", "package", "status", "active_until"],
+    );
 
-    let mut all_customers = Customer::query()
-        .order_by(Customer::id.desc())
-        .get()
-        .await?;
+    let all_customers = Customer::query().order_by(Customer::id.desc()).get().await?;
 
-    if !search.is_empty() {
-        let q = search.to_lowercase();
-        all_customers.retain(|c| {
-            c.full_name.to_lowercase().contains(&q)
-                || c.customer_code.to_lowercase().contains(&q)
-                || c.phone_whatsapp.to_lowercase().contains(&q)
-                || c.email
-                    .as_deref()
-                    .is_some_and(|e| e.to_lowercase().contains(&q))
-        });
-    }
-
-    let total = all_customers.len();
-    let per_page: usize = 20;
-    let current_page = (filters.page as usize).max(1);
-    let last_page = total.div_ceil(per_page).max(1);
-    let page = current_page.min(last_page);
-    let start = (page - 1) * per_page;
-    let slice = all_customers
-        .into_iter()
-        .skip(start)
-        .take(per_page)
-        .collect::<Vec<_>>();
-
-    let users_by_id: HashMap<i64, User> = User::all()
-        .await?
-        .into_iter()
-        .map(|u| (u.id, u))
-        .collect();
-    let packages_by_id: HashMap<i64, Package> = Package::all()
-        .await?
-        .into_iter()
-        .map(|p| (p.id, p))
-        .collect();
-    let subs = Subscription::query()
-        .order_by(Subscription::id.desc())
-        .get()
-        .await?;
+    let users_by_id: HashMap<i64, User> = User::all().await?.into_iter().map(|u| (u.id, u)).collect();
+    let packages_by_id: HashMap<i64, Package> = Package::all().await?.into_iter().map(|p| (p.id, p)).collect();
+    let subs = Subscription::query().order_by(Subscription::id.desc()).get().await?;
 
     let mut subs_by_customer: HashMap<i64, Vec<Subscription>> = HashMap::new();
     for s in subs {
         subs_by_customer.entry(s.customer_id).or_default().push(s);
     }
 
-    let items: Vec<CustomerListItem> = slice
+    let mut items: Vec<(CustomerListItem, Option<i64>)> = all_customers
         .into_iter()
+        .filter(|c| {
+            let customer_subs = subs_by_customer.get(&c.id);
+            let first_sub = customer_subs.and_then(|v| v.first());
+
+            if !status_filter.is_empty() && status_filter != "all" {
+                let matches_status = match first_sub {
+                    Some(sub) => subscription_status_slug(sub.status) == status_filter,
+                    None => status_filter == "pending_installation",
+                };
+                if !matches_status {
+                    return false;
+                }
+            }
+
+            if let Some(pid) = package_filter {
+                let has_pkg = customer_subs.is_some_and(|list| list.iter().any(|s| s.package_id == pid));
+                if !has_pkg {
+                    return false;
+                }
+            }
+
+            if !search.is_empty() {
+                let q = search.to_lowercase();
+                let matches_customer = c.full_name.to_lowercase().contains(&q)
+                    || c.customer_code.to_lowercase().contains(&q)
+                    || c.phone_whatsapp.to_lowercase().contains(&q)
+                    || c.email.as_deref().is_some_and(|e| e.to_lowercase().contains(&q))
+                    || c.installation_address.to_lowercase().contains(&q);
+                let matches_sub = customer_subs.is_some_and(|list| {
+                    list.iter().any(|s| {
+                        s.service_username.to_lowercase().contains(&q)
+                            || s.static_ip_address
+                                .as_deref()
+                                .is_some_and(|ip| ip.to_lowercase().contains(&q))
+                    })
+                });
+                if !matches_customer && !matches_sub {
+                    return false;
+                }
+            }
+
+            true
+        })
         .map(|c| {
             let portal_username = c
                 .user_id
@@ -161,22 +192,72 @@ pub async fn index(Query(filters): Query<CustomerFilters>) -> laravel::Result<Pa
             let customer_subs = subs_by_customer.get(&c.id);
             let first_sub = customer_subs.and_then(|v| v.first());
 
-            CustomerListItem {
-                id: c.id,
-                customer_code: c.customer_code,
-                full_name: c.full_name,
-                phone_whatsapp: c.phone_whatsapp,
-                email: c.email,
-                installation_address: c.installation_address,
-                portal_username,
-                subscriptions_count: customer_subs.map_or(0, Vec::len),
-                primary_status: first_sub.map(|s| s.status),
-                primary_package: first_sub
-                    .and_then(|s| packages_by_id.get(&s.package_id))
-                    .map(|p| p.name.clone()),
-                primary_next_billing: first_sub.map(|s| s.next_billing_date.to_string()),
-            }
+            (
+                CustomerListItem {
+                    id: c.id,
+                    customer_code: c.customer_code,
+                    full_name: c.full_name,
+                    phone_whatsapp: c.phone_whatsapp,
+                    email: c.email,
+                    installation_address: c.installation_address,
+                    portal_username,
+                    subscriptions_count: customer_subs.map_or(0, Vec::len),
+                    primary_status: first_sub.map(|s| s.status),
+                    primary_package: first_sub
+                        .and_then(|s| packages_by_id.get(&s.package_id))
+                        .map(|p| p.name.clone()),
+                    primary_next_billing: first_sub.map(|s| s.next_billing_date.to_string()),
+                },
+                first_sub.map(|s| s.package_id),
+            )
         })
+        .collect();
+
+    if !sort_key.is_empty() {
+        use crate::http::handlers::{apply_sort_dir, cmp_str_ci};
+        items.sort_by(|(a, _), (b, _)| {
+            let ord = match sort_key.as_str() {
+                "name" => {
+                    cmp_str_ci(&a.full_name, &b.full_name).then_with(|| cmp_str_ci(&a.customer_code, &b.customer_code))
+                }
+                "contact" => cmp_str_ci(&a.phone_whatsapp, &b.phone_whatsapp),
+                "package" => cmp_str_ci(
+                    a.primary_package.as_deref().unwrap_or(""),
+                    b.primary_package.as_deref().unwrap_or(""),
+                ),
+                "status" => {
+                    let sa = a
+                        .primary_status
+                        .map(subscription_status_slug)
+                        .unwrap_or("pending_installation");
+                    let sb = b
+                        .primary_status
+                        .map(subscription_status_slug)
+                        .unwrap_or("pending_installation");
+                    sa.cmp(sb)
+                }
+                "active_until" => a
+                    .primary_next_billing
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.primary_next_billing.as_deref().unwrap_or("")),
+                _ => std::cmp::Ordering::Equal,
+            };
+            apply_sort_dir(ord, &sort_dir).then_with(|| b.id.cmp(&a.id))
+        });
+    }
+
+    let total = items.len();
+    let per_page: usize = 20;
+    let current_page = (filters.page as usize).max(1);
+    let last_page = total.div_ceil(per_page).max(1);
+    let page = current_page.min(last_page);
+    let start = (page - 1) * per_page;
+    let slice: Vec<CustomerListItem> = items
+        .into_iter()
+        .skip(start)
+        .take(per_page)
+        .map(|(item, _)| item)
         .collect();
 
     let package_options: Vec<SelectOption> = Package::query()
@@ -208,7 +289,7 @@ pub async fn index(Query(filters): Query<CustomerFilters>) -> laravel::Result<Pa
     Ok(inertia::render(
         "Admin/Customers/Index",
         props! {
-            customers => items,
+            customers => slice,
             pagination => serde_json::json!({
                 "total": total,
                 "per_page": per_page,
@@ -216,6 +297,10 @@ pub async fn index(Query(filters): Query<CustomerFilters>) -> laravel::Result<Pa
                 "last_page": last_page,
             }),
             search => search,
+            status => status_filter,
+            package_id => package_filter.map(|id| id.to_string()).unwrap_or_default(),
+            sort => sort_key,
+            dir => sort_dir,
             packages => package_options,
             routers => router_options,
         },
@@ -279,16 +364,9 @@ pub async fn show(customer: Customer) -> laravel::Result<Page> {
         None => None,
     };
 
-    let packages_by_id: HashMap<i64, Package> = Package::all()
-        .await?
-        .into_iter()
-        .map(|p| (p.id, p))
-        .collect();
-    let routers_by_id: HashMap<i64, MikrotikRouter> = MikrotikRouter::all()
-        .await?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
+    let packages_by_id: HashMap<i64, Package> = Package::all().await?.into_iter().map(|p| (p.id, p)).collect();
+    let routers_by_id: HashMap<i64, MikrotikRouter> =
+        MikrotikRouter::all().await?.into_iter().map(|r| (r.id, r)).collect();
 
     let raw_subscriptions = Subscription::query()
         .filter(Subscription::customer_id.eq(customer.id))
@@ -439,10 +517,7 @@ pub async fn store(
     Ok(redirect!(show, &result.customer))
 }
 
-pub async fn update(
-    mut customer: Customer,
-    Valid(form): Valid<UpdateCustomerForm>,
-) -> laravel::Result<Redirect> {
+pub async fn update(mut customer: Customer, Valid(form): Valid<UpdateCustomerForm>) -> laravel::Result<Redirect> {
     let code = form.customer_code.trim().to_string();
     let duplicate = Customer::query()
         .filter(Customer::customer_code.eq(&code) & Customer::id.ne(customer.id))
@@ -485,10 +560,7 @@ pub async fn destroy(customer: Customer) -> laravel::Result<Redirect> {
         .await?;
 
     if has_invoices {
-        inertia::flash(
-            "error",
-            "Cannot delete customer with existing invoices.",
-        )?;
+        inertia::flash("error", "Cannot delete customer with existing invoices.")?;
         return Ok(redirect!(index));
     }
 
@@ -507,7 +579,5 @@ pub async fn destroy(customer: Customer) -> laravel::Result<Redirect> {
 }
 
 fn clean_opt(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }

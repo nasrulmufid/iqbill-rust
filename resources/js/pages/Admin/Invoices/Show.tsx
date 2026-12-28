@@ -1,6 +1,7 @@
 import { Link, router, useForm, usePage } from '@inertiajs/react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import Modal from '../../../components/Modal';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout, { notifyCopy } from '../../../layouts/AppLayout';
 import type { SharedProps } from '../../../types';
@@ -55,6 +56,15 @@ type Props = {
     payments: PaymentRow[];
 };
 
+const PAYMENT_ATTEMPT_SORT_ACCESSORS = {
+    attempt_number: (p: PaymentRow) => p.attempt_number,
+    payment_code: (p: PaymentRow) => p.payment_code,
+    gateway: (p: PaymentRow) => p.gateway,
+    amount: (p: PaymentRow) => Number.parseFloat(p.amount || '0'),
+    status: (p: PaymentRow) => p.status,
+    paid_at: (p: PaymentRow) => p.paid_at,
+};
+
 export default function InvoiceShow({ invoice, customer, subscription, payments }: Props) {
     const { auth } = usePage<SharedProps>().props;
     const isPayable = invoice.status !== 'paid' && invoice.status !== 'cancelled';
@@ -68,7 +78,29 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
     const latestAttempt = payments.length > 0 ? payments[payments.length - 1] : null;
 
     const [voidModalOpen, setVoidModalOpen] = useState(false);
+    const [paymentSearch, setPaymentSearch] = useState('');
+    const [paymentStatus, setPaymentStatus] = useState('');
     const voidForm = useForm({ reason: '' });
+
+    const filteredPayments = useMemo(() => {
+        const q = paymentSearch.trim().toLowerCase();
+        return payments.filter((p) => {
+            if (paymentStatus && p.status !== paymentStatus) return false;
+            if (!q) return true;
+            return (
+                p.payment_code.toLowerCase().includes(q) ||
+                (p.external_reference ?? '').toLowerCase().includes(q) ||
+                p.gateway.toLowerCase().includes(q)
+            );
+        });
+    }, [payments, paymentSearch, paymentStatus]);
+
+    const {
+        sortedItems: sortedPayments,
+        sortKey: paySortKey,
+        sortDir: paySortDir,
+        toggleSort: togglePaySort,
+    } = useClientSort(filteredPayments, PAYMENT_ATTEMPT_SORT_ACCESSORS);
 
     const handleManualPayment = () => {
         if (
@@ -236,33 +268,100 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
 
             <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-sm font-semibold text-slate-900">Payment Attempts</h2>
-                    {isPayable &&
-                        latestAttempt &&
-                        (latestAttempt.status === 'cancelled' ||
-                            latestAttempt.status === 'expired' ||
-                            latestAttempt.status === 'failed') && (
-                            <p className="text-xs text-slate-500">
-                                Latest gateway attempt was {latestAttempt.status}. Opening the Smart Pay Link will
-                                automatically generate a fresh QRIS session.
-                            </p>
-                        )}
+                    <div>
+                        <h2 className="text-sm font-semibold text-slate-900">Payment Attempts</h2>
+                        {isPayable &&
+                            latestAttempt &&
+                            (latestAttempt.status === 'cancelled' ||
+                                latestAttempt.status === 'expired' ||
+                                latestAttempt.status === 'failed') && (
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                    Latest gateway attempt was {latestAttempt.status}. Opening the Smart Pay Link will
+                                    automatically generate a fresh QRIS session.
+                                </p>
+                            )}
+                    </div>
+                    {payments.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2">
+                            <input
+                                type="search"
+                                value={paymentSearch}
+                                onChange={(e) => setPaymentSearch(e.target.value)}
+                                placeholder="Filter code, ref, channel..."
+                                className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900"
+                            />
+                            <select
+                                value={paymentStatus}
+                                onChange={(e) => setPaymentStatus(e.target.value)}
+                                className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                            >
+                                <option value="">All Statuses</option>
+                                <option value="pending">Pending</option>
+                                <option value="paid">Paid</option>
+                                <option value="cancelled">Cancelled</option>
+                                <option value="expired">Expired</option>
+                                <option value="failed">Failed</option>
+                            </select>
+                        </div>
+                    )}
                 </div>
                 <div className="overflow-x-auto">
                     <table className="min-w-full divide-y divide-slate-200 text-sm">
                         <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th className="px-4 py-3">#</th>
-                                <th className="px-4 py-3">Payment Code / Ref</th>
-                                <th className="px-4 py-3">Channel</th>
-                                <th className="px-4 py-3">Amount</th>
-                                <th className="px-4 py-3">Status</th>
-                                <th className="px-4 py-3">Paid At</th>
+                                <SortableTh
+                                    label="#"
+                                    sortKey="attempt_number"
+                                    activeKey={paySortKey}
+                                    direction={paySortDir}
+                                    onSort={togglePaySort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Payment Code / Ref"
+                                    sortKey="payment_code"
+                                    activeKey={paySortKey}
+                                    direction={paySortDir}
+                                    onSort={togglePaySort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Channel"
+                                    sortKey="gateway"
+                                    activeKey={paySortKey}
+                                    direction={paySortDir}
+                                    onSort={togglePaySort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Amount"
+                                    sortKey="amount"
+                                    activeKey={paySortKey}
+                                    direction={paySortDir}
+                                    onSort={togglePaySort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Status"
+                                    sortKey="status"
+                                    activeKey={paySortKey}
+                                    direction={paySortDir}
+                                    onSort={togglePaySort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Paid At"
+                                    sortKey="paid_at"
+                                    activeKey={paySortKey}
+                                    direction={paySortDir}
+                                    onSort={togglePaySort}
+                                    className="px-4 py-3"
+                                />
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                            {payments.map((p) => (
-                                <tr key={p.id}>
+                            {sortedPayments.map((p) => (
+                                <tr key={p.id} className="hover:bg-slate-50/70">
                                     <td className="px-4 py-3 text-xs text-slate-500">{p.attempt_number}</td>
                                     <td className="px-4 py-3 font-mono text-xs">
                                         <p className="font-semibold text-slate-900">{p.payment_code}</p>
@@ -280,10 +379,12 @@ export default function InvoiceShow({ invoice, customer, subscription, payments 
                                     <td className="px-4 py-3 font-mono text-xs text-slate-600">{p.paid_at ?? '—'}</td>
                                 </tr>
                             ))}
-                            {payments.length === 0 && (
+                            {sortedPayments.length === 0 && (
                                 <tr>
                                     <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-500">
-                                        No payment attempts recorded yet.
+                                        {payments.length === 0
+                                            ? 'No payment attempts recorded yet.'
+                                            : 'No payment attempts match your filter.'}
                                     </td>
                                 </tr>
                             )}

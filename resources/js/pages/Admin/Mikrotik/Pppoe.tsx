@@ -1,7 +1,8 @@
 import { Link, router, useForm } from '@inertiajs/react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
+import { SortableTh, ipv4ToNumber, parseMikrotikUptime, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -57,6 +58,28 @@ type Props = {
 const LABEL_CLS = 'block text-xs font-medium text-slate-600';
 const INPUT_CLS = 'mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900';
 
+const ACTIVE_SORT_ACCESSORS = {
+    name: (s: ActiveSession) => s.name,
+    address: (s: ActiveSession) => ipv4ToNumber(s.address),
+    caller_id: (s: ActiveSession) => s.caller_id,
+    uptime: (s: ActiveSession) => parseMikrotikUptime(s.uptime),
+};
+
+const SECRET_SORT_ACCESSORS = {
+    name: (s: SecretInfo) => s.name,
+    profile: (s: SecretInfo) => s.profile,
+    remote_address: (s: SecretInfo) => ipv4ToNumber(s.remote_address),
+    comment: (s: SecretInfo) => s.comment,
+    status: (s: SecretInfo) => (s.disabled ? 'inactive' : 'active'),
+};
+
+const PROFILE_SORT_ACCESSORS = {
+    name: (p: ProfileInfo) => p.name,
+    local_address: (p: ProfileInfo) => ipv4ToNumber(p.local_address),
+    remote_address: (p: ProfileInfo) => p.remote_address,
+    rate_limit: (p: ProfileInfo) => p.rate_limit,
+};
+
 export default function MikrotikPppoe({
     routers,
     selected_router_id,
@@ -66,11 +89,74 @@ export default function MikrotikPppoe({
     error_message,
 }: Props) {
     const [tab, setTab] = useState<'active' | 'secrets' | 'profiles'>('active');
+    const [activeSearch, setActiveSearch] = useState('');
+    const [secretSearch, setSecretSearch] = useState('');
+    const [secretStatusFilter, setSecretStatusFilter] = useState<'all' | 'active' | 'disabled'>('all');
+    const [profileSearch, setProfileSearch] = useState('');
     const [showSecretModal, setShowSecretModal] = useState(false);
     const [showProfileModal, setShowProfileModal] = useState(false);
     const [monitorUser, setMonitorUser] = useState<string | null>(null);
     const [traffic, setTraffic] = useState<TrafficSample | null>(null);
     const [trafficErr, setTrafficErr] = useState<string | null>(null);
+
+    const filteredActive = useMemo(() => {
+        const q = activeSearch.trim().toLowerCase();
+        if (!q) return active_sessions;
+        return active_sessions.filter(
+            (s) =>
+                s.name.toLowerCase().includes(q) ||
+                s.address.toLowerCase().includes(q) ||
+                s.caller_id.toLowerCase().includes(q),
+        );
+    }, [active_sessions, activeSearch]);
+
+    const {
+        sortedItems: sortedActive,
+        sortKey: activeSortKey,
+        sortDir: activeSortDir,
+        toggleSort: toggleActiveSort,
+    } = useClientSort(filteredActive, ACTIVE_SORT_ACCESSORS);
+
+    const filteredSecrets = useMemo(() => {
+        const q = secretSearch.trim().toLowerCase();
+        return secrets.filter((sec) => {
+            if (secretStatusFilter === 'active' && sec.disabled) return false;
+            if (secretStatusFilter === 'disabled' && !sec.disabled) return false;
+            if (!q) return true;
+            return (
+                sec.name.toLowerCase().includes(q) ||
+                sec.profile.toLowerCase().includes(q) ||
+                sec.remote_address.toLowerCase().includes(q) ||
+                sec.comment.toLowerCase().includes(q)
+            );
+        });
+    }, [secrets, secretSearch, secretStatusFilter]);
+
+    const {
+        sortedItems: sortedSecrets,
+        sortKey: secretSortKey,
+        sortDir: secretSortDir,
+        toggleSort: toggleSecretSort,
+    } = useClientSort(filteredSecrets, SECRET_SORT_ACCESSORS);
+
+    const filteredProfiles = useMemo(() => {
+        const q = profileSearch.trim().toLowerCase();
+        if (!q) return profiles;
+        return profiles.filter(
+            (p) =>
+                p.name.toLowerCase().includes(q) ||
+                p.local_address.toLowerCase().includes(q) ||
+                p.remote_address.toLowerCase().includes(q) ||
+                p.rate_limit.toLowerCase().includes(q),
+        );
+    }, [profiles, profileSearch]);
+
+    const {
+        sortedItems: sortedProfiles,
+        sortKey: profileSortKey,
+        sortDir: profileSortDir,
+        toggleSort: toggleProfileSort,
+    } = useClientSort(filteredProfiles, PROFILE_SORT_ACCESSORS);
 
     const secretForm = useForm({
         router_id: selected_router_id ?? 0,
@@ -330,54 +416,106 @@ export default function MikrotikPppoe({
                                 description="Currently no PPPoE subscribers are connected on this router."
                             />
                         ) : (
-                            <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
-                                <table className="min-w-full divide-y divide-slate-100 text-sm">
-                                    <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
-                                        <tr>
-                                            <th className="px-5 py-3">Username</th>
-                                            <th className="px-5 py-3">IP Address</th>
-                                            <th className="px-5 py-3">Caller ID (MAC)</th>
-                                            <th className="px-5 py-3">Uptime</th>
-                                            <th className="px-5 py-3 text-right">Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100">
-                                        {active_sessions.map((s) => (
-                                            <tr key={s.id} className="hover:bg-slate-50/70">
-                                                <td className="px-5 py-3 font-mono font-semibold text-slate-900">
-                                                    {s.name}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-indigo-700">
-                                                    {s.address}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-500">
-                                                    {s.caller_id || '-'}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-600">
-                                                    {s.uptime}
-                                                </td>
-                                                <td className="px-5 py-3 text-right whitespace-nowrap">
-                                                    <div className="inline-flex items-center gap-1.5">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => setMonitorUser(s.name)}
-                                                            className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer"
-                                                        >
-                                                            Traffic
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleDisconnect(s)}
-                                                            className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
-                                                        >
-                                                            Disconnect
-                                                        </button>
-                                                    </div>
-                                                </td>
+                            <div className="space-y-3">
+                                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-sm">
+                                    <input
+                                        type="search"
+                                        value={activeSearch}
+                                        onChange={(e) => setActiveSearch(e.target.value)}
+                                        placeholder="Filter username, IP address, or Caller ID (MAC)..."
+                                        className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-sm text-slate-900"
+                                    />
+                                    <span className="text-xs text-slate-500">
+                                        {sortedActive.length} / {active_sessions.length}
+                                    </span>
+                                </div>
+                                <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
+                                    <table className="min-w-full divide-y divide-slate-100 text-sm">
+                                        <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                                            <tr>
+                                                <SortableTh
+                                                    label="Username"
+                                                    sortKey="name"
+                                                    activeKey={activeSortKey}
+                                                    direction={activeSortDir}
+                                                    onSort={toggleActiveSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="IP Address"
+                                                    sortKey="address"
+                                                    activeKey={activeSortKey}
+                                                    direction={activeSortDir}
+                                                    onSort={toggleActiveSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Caller ID (MAC)"
+                                                    sortKey="caller_id"
+                                                    activeKey={activeSortKey}
+                                                    direction={activeSortDir}
+                                                    onSort={toggleActiveSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Uptime"
+                                                    sortKey="uptime"
+                                                    activeKey={activeSortKey}
+                                                    direction={activeSortDir}
+                                                    onSort={toggleActiveSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <th className="px-5 py-3 text-right">Actions</th>
                                             </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {sortedActive.map((s) => (
+                                                <tr key={s.id} className="hover:bg-slate-50/70">
+                                                    <td className="px-5 py-3 font-mono font-semibold text-slate-900">
+                                                        {s.name}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-indigo-700">
+                                                        {s.address}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-slate-500">
+                                                        {s.caller_id || '-'}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-slate-600">
+                                                        {s.uptime}
+                                                    </td>
+                                                    <td className="px-5 py-3 text-right whitespace-nowrap">
+                                                        <div className="inline-flex items-center gap-1.5">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setMonitorUser(s.name)}
+                                                                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                                                            >
+                                                                Traffic
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleDisconnect(s)}
+                                                                className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
+                                                            >
+                                                                Disconnect
+                                                            </button>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                            {sortedActive.length === 0 && (
+                                                <tr>
+                                                    <td
+                                                        colSpan={5}
+                                                        className="px-5 py-6 text-center text-xs text-slate-500"
+                                                    >
+                                                        No active sessions match your filter.
+                                                    </td>
+                                                </tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
                             </div>
                         ))}
 
@@ -398,60 +536,130 @@ export default function MikrotikPppoe({
                                 }
                             />
                         ) : (
-                            <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
-                                <table className="min-w-full divide-y divide-slate-100 text-sm">
-                                    <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
-                                        <tr>
-                                            <th className="px-5 py-3">Username</th>
-                                            <th className="px-5 py-3">Profile</th>
-                                            <th className="px-5 py-3">Remote Address</th>
-                                            <th className="px-5 py-3">Comment</th>
-                                            <th className="px-5 py-3">Status</th>
-                                            <th className="px-5 py-3 text-right">Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100">
-                                        {secrets.map((sec) => (
-                                            <tr key={sec.id} className="hover:bg-slate-50/70">
-                                                <td className="px-5 py-3 font-mono font-semibold text-slate-900">
-                                                    {sec.name}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-700">
-                                                    {sec.profile}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-indigo-700">
-                                                    {sec.remote_address || (
-                                                        <span className="text-slate-400 italic">Dynamic</span>
-                                                    )}
-                                                </td>
-                                                <td className="px-5 py-3 text-xs text-slate-500">
-                                                    {sec.comment || '-'}
-                                                </td>
-                                                <td className="px-5 py-3">
-                                                    <StatusBadge status={sec.disabled ? 'inactive' : 'active'} />
-                                                </td>
-                                                <td className="px-5 py-3 text-right whitespace-nowrap">
-                                                    <div className="inline-flex items-center gap-1.5">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleToggleSecret(sec)}
-                                                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                                                        >
-                                                            {sec.disabled ? 'Enable' : 'Disable'}
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleDeleteSecret(sec)}
-                                                            className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
-                                                        >
-                                                            Delete
-                                                        </button>
-                                                    </div>
-                                                </td>
+                            <div className="space-y-3">
+                                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-sm">
+                                    <input
+                                        type="search"
+                                        value={secretSearch}
+                                        onChange={(e) => setSecretSearch(e.target.value)}
+                                        placeholder="Filter username, profile, remote IP, or comment..."
+                                        className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-sm text-slate-900"
+                                    />
+                                    <select
+                                        value={secretStatusFilter}
+                                        onChange={(e) =>
+                                            setSecretStatusFilter(e.target.value as 'all' | 'active' | 'disabled')
+                                        }
+                                        className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800"
+                                    >
+                                        <option value="all">All Statuses</option>
+                                        <option value="active">Active</option>
+                                        <option value="disabled">Disabled</option>
+                                    </select>
+                                    <span className="text-xs text-slate-500">
+                                        {sortedSecrets.length} / {secrets.length}
+                                    </span>
+                                </div>
+                                <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
+                                    <table className="min-w-full divide-y divide-slate-100 text-sm">
+                                        <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                                            <tr>
+                                                <SortableTh
+                                                    label="Username"
+                                                    sortKey="name"
+                                                    activeKey={secretSortKey}
+                                                    direction={secretSortDir}
+                                                    onSort={toggleSecretSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Profile"
+                                                    sortKey="profile"
+                                                    activeKey={secretSortKey}
+                                                    direction={secretSortDir}
+                                                    onSort={toggleSecretSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Remote Address"
+                                                    sortKey="remote_address"
+                                                    activeKey={secretSortKey}
+                                                    direction={secretSortDir}
+                                                    onSort={toggleSecretSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Comment"
+                                                    sortKey="comment"
+                                                    activeKey={secretSortKey}
+                                                    direction={secretSortDir}
+                                                    onSort={toggleSecretSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Status"
+                                                    sortKey="status"
+                                                    activeKey={secretSortKey}
+                                                    direction={secretSortDir}
+                                                    onSort={toggleSecretSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <th className="px-5 py-3 text-right">Actions</th>
                                             </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {sortedSecrets.map((sec) => (
+                                                <tr key={sec.id} className="hover:bg-slate-50/70">
+                                                    <td className="px-5 py-3 font-mono font-semibold text-slate-900">
+                                                        {sec.name}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-slate-700">
+                                                        {sec.profile}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-indigo-700">
+                                                        {sec.remote_address || (
+                                                            <span className="text-slate-400 italic">Dynamic</span>
+                                                        )}
+                                                    </td>
+                                                    <td className="px-5 py-3 text-xs text-slate-500">
+                                                        {sec.comment || '-'}
+                                                    </td>
+                                                    <td className="px-5 py-3">
+                                                        <StatusBadge status={sec.disabled ? 'inactive' : 'active'} />
+                                                    </td>
+                                                    <td className="px-5 py-3 text-right whitespace-nowrap">
+                                                        <div className="inline-flex items-center gap-1.5">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleToggleSecret(sec)}
+                                                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                                            >
+                                                                {sec.disabled ? 'Enable' : 'Disable'}
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleDeleteSecret(sec)}
+                                                                className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
+                                                            >
+                                                                Delete
+                                                            </button>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                            {sortedSecrets.length === 0 && (
+                                                <tr>
+                                                    <td
+                                                        colSpan={6}
+                                                        className="px-5 py-6 text-center text-xs text-slate-500"
+                                                    >
+                                                        No PPPoE secrets match your filter.
+                                                    </td>
+                                                </tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
                             </div>
                         ))}
 
@@ -472,45 +680,97 @@ export default function MikrotikPppoe({
                                 }
                             />
                         ) : (
-                            <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
-                                <table className="min-w-full divide-y divide-slate-100 text-sm">
-                                    <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
-                                        <tr>
-                                            <th className="px-5 py-3">Profile Name</th>
-                                            <th className="px-5 py-3">Local Address</th>
-                                            <th className="px-5 py-3">Remote Pool / IP</th>
-                                            <th className="px-5 py-3">Rate Limit</th>
-                                            <th className="px-5 py-3 text-right">Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100">
-                                        {profiles.map((p) => (
-                                            <tr key={p.id} className="hover:bg-slate-50/70">
-                                                <td className="px-5 py-3 font-mono font-semibold text-slate-900">
-                                                    {p.name}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-600">
-                                                    {p.local_address || '-'}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-600">
-                                                    {p.remote_address || '-'}
-                                                </td>
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-700">
-                                                    {p.rate_limit || '-'}
-                                                </td>
-                                                <td className="px-5 py-3 text-right whitespace-nowrap">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleDeleteProfile(p)}
-                                                        className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
-                                                    >
-                                                        Delete
-                                                    </button>
-                                                </td>
+                            <div className="space-y-3">
+                                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-sm">
+                                    <input
+                                        type="search"
+                                        value={profileSearch}
+                                        onChange={(e) => setProfileSearch(e.target.value)}
+                                        placeholder="Filter profile name, local/remote address, or rate limit..."
+                                        className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-sm text-slate-900"
+                                    />
+                                    <span className="text-xs text-slate-500">
+                                        {sortedProfiles.length} / {profiles.length}
+                                    </span>
+                                </div>
+                                <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
+                                    <table className="min-w-full divide-y divide-slate-100 text-sm">
+                                        <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                                            <tr>
+                                                <SortableTh
+                                                    label="Profile Name"
+                                                    sortKey="name"
+                                                    activeKey={profileSortKey}
+                                                    direction={profileSortDir}
+                                                    onSort={toggleProfileSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Local Address"
+                                                    sortKey="local_address"
+                                                    activeKey={profileSortKey}
+                                                    direction={profileSortDir}
+                                                    onSort={toggleProfileSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Remote Pool / IP"
+                                                    sortKey="remote_address"
+                                                    activeKey={profileSortKey}
+                                                    direction={profileSortDir}
+                                                    onSort={toggleProfileSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <SortableTh
+                                                    label="Rate Limit"
+                                                    sortKey="rate_limit"
+                                                    activeKey={profileSortKey}
+                                                    direction={profileSortDir}
+                                                    onSort={toggleProfileSort}
+                                                    className="px-5 py-3"
+                                                />
+                                                <th className="px-5 py-3 text-right">Actions</th>
                                             </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {sortedProfiles.map((p) => (
+                                                <tr key={p.id} className="hover:bg-slate-50/70">
+                                                    <td className="px-5 py-3 font-mono font-semibold text-slate-900">
+                                                        {p.name}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-slate-600">
+                                                        {p.local_address || '-'}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-slate-600">
+                                                        {p.remote_address || '-'}
+                                                    </td>
+                                                    <td className="px-5 py-3 font-mono text-xs text-slate-700">
+                                                        {p.rate_limit || '-'}
+                                                    </td>
+                                                    <td className="px-5 py-3 text-right whitespace-nowrap">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleDeleteProfile(p)}
+                                                            className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 cursor-pointer"
+                                                        >
+                                                            Delete
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                            {sortedProfiles.length === 0 && (
+                                                <tr>
+                                                    <td
+                                                        colSpan={5}
+                                                        className="px-5 py-6 text-center text-xs text-slate-500"
+                                                    >
+                                                        No PPPoE profiles match your filter.
+                                                    </td>
+                                                </tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
                             </div>
                         ))}
                 </div>

@@ -1,5 +1,7 @@
 import { Link } from '@inertiajs/react';
+import { useMemo, useState } from 'react';
 import EmptyState from '../../components/EmptyState';
+import { SortableTh, useClientSort } from '../../components/SortableTable';
 import StatusBadge from '../../components/StatusBadge';
 import AppLayout from '../../layouts/AppLayout';
 
@@ -81,6 +83,14 @@ function waHref(phone: string | null): string | null {
     return `https://wa.me/${intl}`;
 }
 
+const PORTAL_INVOICE_SORT_ACCESSORS = {
+    invoice_number: (inv: InvoiceSummary) => inv.invoice_number,
+    period: (inv: InvoiceSummary) => inv.billing_period_start,
+    due_date: (inv: InvoiceSummary) => inv.due_date,
+    total_amount: (inv: InvoiceSummary) => Number.parseFloat(inv.total_amount || '0'),
+    status: (inv: InvoiceSummary) => inv.status,
+};
+
 export default function PortalDashboard({
     customer,
     subscriptions,
@@ -93,6 +103,28 @@ export default function PortalDashboard({
     total_month_bytes,
     company,
 }: PortalDashboardProps) {
+    const [invoiceSearch, setInvoiceSearch] = useState('');
+    const [invoiceStatus, setInvoiceStatus] = useState('');
+
+    const filteredInvoices = useMemo(() => {
+        const q = invoiceSearch.trim().toLowerCase();
+        return recent_invoices.filter((inv) => {
+            if (invoiceStatus && inv.status !== invoiceStatus) return false;
+            if (!q) return true;
+            return (
+                inv.invoice_number.toLowerCase().includes(q) ||
+                inv.billing_period_start.includes(q) ||
+                inv.due_date.includes(q)
+            );
+        });
+    }, [recent_invoices, invoiceSearch, invoiceStatus]);
+
+    const {
+        sortedItems: sortedInvoices,
+        sortKey: invSortKey,
+        sortDir: invSortDir,
+        toggleSort: toggleInvSort,
+    } = useClientSort(filteredInvoices, PORTAL_INVOICE_SORT_ACCESSORS);
     const primaryStatus = subscriptions[0]?.status ?? 'pending_installation';
     const supportWa = waHref(company.company_phone);
 
@@ -363,26 +395,84 @@ export default function PortalDashboard({
 
             {/* Full Billing History Table */}
             <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm overflow-hidden">
-                <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-4">
                     <h3 className="text-sm font-semibold text-slate-900">Billing History</h3>
-                    <Link href="/portal/invoices" className="text-xs font-semibold text-indigo-600 hover:underline">
-                        View All Invoices →
-                    </Link>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <input
+                            type="search"
+                            value={invoiceSearch}
+                            onChange={(e) => setInvoiceSearch(e.target.value)}
+                            placeholder="Filter invoice # or date..."
+                            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900"
+                        />
+                        <select
+                            value={invoiceStatus}
+                            onChange={(e) => setInvoiceStatus(e.target.value)}
+                            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                        >
+                            <option value="">All Status</option>
+                            <option value="unpaid">Unpaid</option>
+                            <option value="overdue">Overdue</option>
+                            <option value="paid">Paid</option>
+                            <option value="cancelled">Cancelled</option>
+                        </select>
+                        <Link
+                            href="/portal/invoices"
+                            className="text-xs font-semibold text-indigo-600 hover:underline whitespace-nowrap"
+                        >
+                            View All Invoices →
+                        </Link>
+                    </div>
                 </div>
                 <div className="overflow-x-auto">
                     <table className="min-w-full divide-y divide-slate-100 text-sm">
                         <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th className="px-4 py-3">Invoice</th>
-                                <th className="px-4 py-3">Period</th>
-                                <th className="px-4 py-3">Due Date</th>
-                                <th className="px-4 py-3">Total</th>
-                                <th className="px-4 py-3">Status</th>
+                                <SortableTh
+                                    label="Invoice"
+                                    sortKey="invoice_number"
+                                    activeKey={invSortKey}
+                                    direction={invSortDir}
+                                    onSort={toggleInvSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Period"
+                                    sortKey="period"
+                                    activeKey={invSortKey}
+                                    direction={invSortDir}
+                                    onSort={toggleInvSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Due Date"
+                                    sortKey="due_date"
+                                    activeKey={invSortKey}
+                                    direction={invSortDir}
+                                    onSort={toggleInvSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Total"
+                                    sortKey="total_amount"
+                                    activeKey={invSortKey}
+                                    direction={invSortDir}
+                                    onSort={toggleInvSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Status"
+                                    sortKey="status"
+                                    activeKey={invSortKey}
+                                    direction={invSortDir}
+                                    onSort={toggleInvSort}
+                                    className="px-4 py-3"
+                                />
                                 <th className="px-4 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                            {recent_invoices.map((inv) => (
+                            {sortedInvoices.map((inv) => (
                                 <tr key={inv.id} className="hover:bg-slate-50/70">
                                     <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900">
                                         {inv.invoice_number}
@@ -419,10 +509,12 @@ export default function PortalDashboard({
                                     </td>
                                 </tr>
                             ))}
-                            {recent_invoices.length === 0 && (
+                            {sortedInvoices.length === 0 && (
                                 <tr>
                                     <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">
-                                        No invoices found yet.
+                                        {recent_invoices.length === 0
+                                            ? 'No invoices found yet.'
+                                            : 'No invoices match your filter.'}
                                     </td>
                                 </tr>
                             )}

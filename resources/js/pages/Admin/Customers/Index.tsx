@@ -5,6 +5,7 @@ import LeafletMapPicker from '../../../components/LeafletMapPicker';
 import Modal from '../../../components/Modal';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
 import PppoeIpInput, { type IpCheckStatus } from '../../../components/PppoeIpInput';
+import { SortableTh, nextSortDirection, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -50,6 +51,10 @@ type Props = {
     customers: CustomerListItem[];
     pagination: PaginationMeta;
     search: string;
+    status: string;
+    package_id: string;
+    sort: string;
+    dir: string;
     packages: SelectOption[];
     routers: SelectOption[];
 };
@@ -120,17 +125,59 @@ function normalizeWhatsappInput(raw: string): string {
     return digits;
 }
 
-export default function CustomersIndex({ customers, pagination, search: initialSearch, packages, routers }: Props) {
+const FAILURE_SORT_ACCESSORS = {
+    row: (item: ImportRowFailure) => item.row,
+    customer_code: (item: ImportRowFailure) => item.customer_code,
+    full_name: (item: ImportRowFailure) => item.full_name,
+    service_username: (item: ImportRowFailure) => item.service_username,
+    reason: (item: ImportRowFailure) => item.reason,
+};
+
+export default function CustomersIndex({
+    customers,
+    pagination,
+    search: initialSearch,
+    status: initialStatus,
+    package_id: initialPackageId,
+    sort: activeSort,
+    dir: activeDir,
+    packages,
+    routers,
+}: Props) {
     const page = usePage();
     const flashedImportReport = useMemo(() => parseImportReport(page.flash?.import_report), [page.flash]);
     const [importReport, setImportReport] = useState<ImportReport | null>(flashedImportReport);
+    const [failureQuery, setFailureQuery] = useState('');
     const [search, setSearch] = useState(initialSearch);
+    const [statusFilter, setStatusFilter] = useState(initialStatus);
+    const [packageFilter, setPackageFilter] = useState(initialPackageId);
     const [showCreate, setShowCreate] = useState(false);
     const [showBulk, setShowBulk] = useState(false);
     const [showImport, setShowImport] = useState(false);
     const [selectedIds, setSelectedIds] = useState<number[]>([]);
     const [geoNote, setGeoNote] = useState<string | null>(null);
     const [ipStatus, setIpStatus] = useState<IpCheckStatus>('empty');
+
+    const filteredFailures = useMemo(() => {
+        const list = importReport?.failures ?? [];
+        const q = failureQuery.trim().toLowerCase();
+        if (!q) return list;
+        return list.filter(
+            (f) =>
+                String(f.row).includes(q) ||
+                f.customer_code.toLowerCase().includes(q) ||
+                f.full_name.toLowerCase().includes(q) ||
+                f.service_username.toLowerCase().includes(q) ||
+                f.reason.toLowerCase().includes(q),
+        );
+    }, [importReport, failureQuery]);
+
+    const {
+        sortedItems: sortedFailures,
+        sortKey: failureSortKey,
+        sortDir: failureSortDir,
+        toggleSort: toggleFailureSort,
+    } = useClientSort(filteredFailures, FAILURE_SORT_ACCESSORS);
 
     useEffect(() => {
         if (flashedImportReport) {
@@ -208,14 +255,51 @@ export default function CustomersIndex({ customers, pagination, search: initialS
         setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
     };
 
+    const visitCustomers = (next: {
+        search?: string;
+        status?: string;
+        package_id?: string;
+        sort?: string;
+        dir?: string;
+    }) => {
+        const params: Record<string, string> = {};
+        if (next.search) params.search = next.search;
+        if (next.status && next.status !== 'all') params.status = next.status;
+        if (next.package_id) params.package_id = next.package_id;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/admin/customers', params, { preserveState: true, replace: true });
+    };
+
     const handleSearch = (e: FormEvent) => {
         e.preventDefault();
-        router.get('/admin/customers', { search }, { preserveState: true, replace: true });
+        visitCustomers({
+            search,
+            status: statusFilter,
+            package_id: packageFilter,
+            sort: activeSort,
+            dir: activeDir,
+        });
     };
 
     const resetSearch = () => {
         setSearch('');
+        setStatusFilter('');
+        setPackageFilter('');
         router.get('/admin/customers', {}, { preserveState: true, replace: true });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visitCustomers({
+            search: initialSearch,
+            status: initialStatus,
+            package_id: initialPackageId,
+            sort: key,
+            dir: nextDir,
+        });
     };
 
     const openBulkModal = () => {
@@ -470,48 +554,94 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                         </div>
 
                         {importReport.failures.length > 0 && (
-                            <div className="max-h-72 overflow-auto">
-                                <table className="min-w-full divide-y divide-slate-200 text-xs">
-                                    <thead className="bg-slate-50 sticky top-0">
-                                        <tr>
-                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
-                                                Baris
-                                            </th>
-                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
-                                                Customer Code
-                                            </th>
-                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
-                                                Full Name
-                                            </th>
-                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
-                                                PPPoE Username
-                                            </th>
-                                            <th className="px-4 py-2.5 text-left font-semibold text-slate-600">
-                                                Alasan Gagal Validasi
-                                            </th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-100 bg-white">
-                                        {importReport.failures.map((item, idx) => (
-                                            <tr key={`${item.row}-${idx}`} className="hover:bg-rose-50/40">
-                                                <td className="px-4 py-2 font-mono font-semibold text-slate-700 whitespace-nowrap">
-                                                    #{item.row}
-                                                </td>
-                                                <td className="px-4 py-2 font-mono text-slate-700 whitespace-nowrap">
-                                                    {item.customer_code || '-'}
-                                                </td>
-                                                <td className="px-4 py-2 text-slate-800 whitespace-nowrap">
-                                                    {item.full_name || '-'}
-                                                </td>
-                                                <td className="px-4 py-2 font-mono text-slate-700 whitespace-nowrap">
-                                                    {item.service_username || '-'}
-                                                </td>
-                                                <td className="px-4 py-2 text-rose-700">{item.reason}</td>
+                            <>
+                                <div className="border-b border-slate-100 bg-white px-4 py-2 flex items-center justify-between gap-2">
+                                    <input
+                                        type="search"
+                                        value={failureQuery}
+                                        onChange={(e) => setFailureQuery(e.target.value)}
+                                        placeholder="Filter baris gagal (nama, PPPoE, alasan)..."
+                                        className="w-full max-w-xs rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs text-slate-900"
+                                    />
+                                    <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                                        {sortedFailures.length} / {importReport.failures.length} baris
+                                    </span>
+                                </div>
+                                <div className="max-h-72 overflow-auto">
+                                    <table className="min-w-full divide-y divide-slate-200 text-xs">
+                                        <thead className="bg-slate-50 sticky top-0">
+                                            <tr>
+                                                <SortableTh
+                                                    label="Baris"
+                                                    sortKey="row"
+                                                    activeKey={failureSortKey}
+                                                    direction={failureSortDir}
+                                                    onSort={toggleFailureSort}
+                                                    className="px-4 py-2.5 text-left"
+                                                />
+                                                <SortableTh
+                                                    label="Customer Code"
+                                                    sortKey="customer_code"
+                                                    activeKey={failureSortKey}
+                                                    direction={failureSortDir}
+                                                    onSort={toggleFailureSort}
+                                                    className="px-4 py-2.5 text-left"
+                                                />
+                                                <SortableTh
+                                                    label="Full Name"
+                                                    sortKey="full_name"
+                                                    activeKey={failureSortKey}
+                                                    direction={failureSortDir}
+                                                    onSort={toggleFailureSort}
+                                                    className="px-4 py-2.5 text-left"
+                                                />
+                                                <SortableTh
+                                                    label="PPPoE Username"
+                                                    sortKey="service_username"
+                                                    activeKey={failureSortKey}
+                                                    direction={failureSortDir}
+                                                    onSort={toggleFailureSort}
+                                                    className="px-4 py-2.5 text-left"
+                                                />
+                                                <SortableTh
+                                                    label="Alasan Gagal Validasi"
+                                                    sortKey="reason"
+                                                    activeKey={failureSortKey}
+                                                    direction={failureSortDir}
+                                                    onSort={toggleFailureSort}
+                                                    className="px-4 py-2.5 text-left"
+                                                />
                                             </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100 bg-white">
+                                            {sortedFailures.map((item, idx) => (
+                                                <tr key={`${item.row}-${idx}`} className="hover:bg-rose-50/40">
+                                                    <td className="px-4 py-2 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                                                        #{item.row}
+                                                    </td>
+                                                    <td className="px-4 py-2 font-mono text-slate-700 whitespace-nowrap">
+                                                        {item.customer_code || '-'}
+                                                    </td>
+                                                    <td className="px-4 py-2 text-slate-800 whitespace-nowrap">
+                                                        {item.full_name || '-'}
+                                                    </td>
+                                                    <td className="px-4 py-2 font-mono text-slate-700 whitespace-nowrap">
+                                                        {item.service_username || '-'}
+                                                    </td>
+                                                    <td className="px-4 py-2 text-rose-700">{item.reason}</td>
+                                                </tr>
+                                            ))}
+                                            {sortedFailures.length === 0 && (
+                                                <tr>
+                                                    <td colSpan={5} className="px-4 py-4 text-center text-slate-500">
+                                                        Tidak ada baris gagal yang cocok dengan filter.
+                                                    </td>
+                                                </tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </>
                         )}
                         {importReport.failed > importReport.failures.length && (
                             <div className="border-t border-rose-100 bg-rose-50/50 px-5 py-2 text-[11px] text-rose-700">
@@ -534,13 +664,37 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                         placeholder="Search Customer ID (IQ-...), name, WhatsApp, PPPoE username, or PPPoE IP..."
                         className="flex-1 min-w-[220px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400"
                     />
+                    <select
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value)}
+                        className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
+                    >
+                        <option value="">All Statuses</option>
+                        <option value="active">ACTIVE</option>
+                        <option value="isolated">ISOLATED</option>
+                        <option value="pending_installation">PENDING INSTALLATION</option>
+                        <option value="suspended">SUSPENDED</option>
+                        <option value="terminated">TERMINATED</option>
+                    </select>
+                    <select
+                        value={packageFilter}
+                        onChange={(e) => setPackageFilter(e.target.value)}
+                        className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 max-w-[220px]"
+                    >
+                        <option value="">All Packages</option>
+                        {packages.map((p) => (
+                            <option key={p.id} value={String(p.id)}>
+                                {p.label}
+                            </option>
+                        ))}
+                    </select>
                     <button
                         type="submit"
                         className="rounded-xl bg-slate-800 hover:bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition cursor-pointer"
                     >
-                        Search
+                        Filter
                     </button>
-                    {initialSearch && (
+                    {(initialSearch || initialStatus || initialPackageId) && (
                         <button
                             type="button"
                             onClick={resetSearch}
@@ -603,8 +757,8 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                     <EmptyState
                         title="No customers found"
                         description={
-                            initialSearch
-                                ? `No customer matches "${initialSearch}". Try another keyword or reset the filter.`
+                            initialSearch || initialStatus || initialPackageId
+                                ? 'No customer matches your active filters. Try adjusting or resetting the filter.'
                                 : 'Register your first customer to provision PPPoE access and generate billing invoices.'
                         }
                         action={
@@ -632,10 +786,46 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                                                 className="h-4 w-4 rounded border-slate-300"
                                             />
                                         </th>
-                                        <th className="px-4 py-3.5">Customer ID &amp; Name</th>
-                                        <th className="px-4 py-3.5">Contact &amp; Portal</th>
-                                        <th className="px-4 py-3.5">Package &amp; Services</th>
-                                        <th className="px-4 py-3.5">Status &amp; Active Until</th>
+                                        <SortableTh
+                                            label="Customer ID & Name"
+                                            sortKey="name"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-4 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Contact & Portal"
+                                            sortKey="contact"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-4 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Package & Services"
+                                            sortKey="package"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-4 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Status"
+                                            sortKey="status"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-4 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Active Until"
+                                            sortKey="active_until"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-4 py-3.5"
+                                        />
                                         <th className="px-4 py-3.5 text-right">Actions</th>
                                     </tr>
                                 </thead>
@@ -684,13 +874,11 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                                                     {c.subscriptions_count} subscription(s)
                                                 </p>
                                             </td>
-                                            <td className="px-4 py-3.5 space-y-1">
+                                            <td className="px-4 py-3.5">
                                                 <StatusBadge status={c.primary_status ?? 'pending_installation'} />
-                                                {c.primary_next_billing && (
-                                                    <p className="font-mono text-[11px] text-slate-500">
-                                                        Until {c.primary_next_billing}
-                                                    </p>
-                                                )}
+                                            </td>
+                                            <td className="px-4 py-3.5 font-mono text-xs text-slate-600 whitespace-nowrap">
+                                                {c.primary_next_billing ?? '—'}
                                             </td>
                                             <td className="px-4 py-3.5 text-right whitespace-nowrap">
                                                 <div className="inline-flex items-center gap-1.5">
@@ -715,7 +903,17 @@ export default function CustomersIndex({ customers, pagination, search: initialS
                             </table>
                         </div>
                         <div className="px-5 py-3 border-t border-slate-100">
-                            <Pagination meta={pagination} baseUrl="/admin/customers" params={{ search }} />
+                            <Pagination
+                                meta={pagination}
+                                baseUrl="/admin/customers"
+                                params={{
+                                    search: initialSearch,
+                                    status: initialStatus,
+                                    package_id: initialPackageId,
+                                    sort: activeSort,
+                                    dir: activeDir,
+                                }}
+                            />
                         </div>
                     </div>
                 )}

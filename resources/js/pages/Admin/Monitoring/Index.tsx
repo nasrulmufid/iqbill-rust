@@ -1,5 +1,6 @@
 import { router } from '@inertiajs/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -64,9 +65,34 @@ function formatMb(bytes: number): string {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const AUDIT_SORT_ACCESSORS = {
+    action: (a: AuditLogRow) => a.action,
+    resource: (a: AuditLogRow) => `${a.auditable_type} #${a.auditable_id}`,
+    created_at: (a: AuditLogRow) => a.created_at,
+};
+
 export default function MonitoringIndex({ snapshot: initial }: Props) {
     const [snapshot, setSnapshot] = useState<Snapshot>(initial);
     const [refreshing, setRefreshing] = useState(false);
+    const [auditSearch, setAuditSearch] = useState('');
+
+    const filteredAudits = useMemo(() => {
+        const q = auditSearch.trim().toLowerCase();
+        if (!q) return snapshot.recent_audits;
+        return snapshot.recent_audits.filter(
+            (a) =>
+                a.action.toLowerCase().includes(q) ||
+                a.auditable_type.toLowerCase().includes(q) ||
+                String(a.auditable_id).includes(q),
+        );
+    }, [snapshot.recent_audits, auditSearch]);
+
+    const {
+        sortedItems: sortedAudits,
+        sortKey: auditSortKey,
+        sortDir: auditSortDir,
+        toggleSort: toggleAuditSort,
+    } = useClientSort(filteredAudits, AUDIT_SORT_ACCESSORS);
 
     const refreshMetrics = () => {
         setRefreshing(true);
@@ -226,22 +252,52 @@ export default function MonitoringIndex({ snapshot: initial }: Props) {
 
             {/* Recent Audit Activity */}
             <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
-                <div className="border-b border-slate-100 px-5 py-3.5 flex items-center justify-between">
+                <div className="border-b border-slate-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-sm font-bold text-slate-900">Recent Audit Activity</h2>
-                    <span className="text-xs text-slate-500">
-                        System Backups Stored: {snapshot.system_backups_count}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-3">
+                        <input
+                            type="search"
+                            value={auditSearch}
+                            onChange={(e) => setAuditSearch(e.target.value)}
+                            placeholder="Filter action or resource..."
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-1 text-xs text-slate-900"
+                        />
+                        <span className="text-xs text-slate-500">
+                            System Backups Stored: {snapshot.system_backups_count}
+                        </span>
+                    </div>
                 </div>
                 <table className="min-w-full divide-y divide-slate-100 text-xs">
                     <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
                         <tr>
-                            <th className="px-4 py-3">Action</th>
-                            <th className="px-4 py-3">Resource</th>
-                            <th className="px-4 py-3">Timestamp</th>
+                            <SortableTh
+                                label="Action"
+                                sortKey="action"
+                                activeKey={auditSortKey}
+                                direction={auditSortDir}
+                                onSort={toggleAuditSort}
+                                className="px-4 py-3"
+                            />
+                            <SortableTh
+                                label="Resource"
+                                sortKey="resource"
+                                activeKey={auditSortKey}
+                                direction={auditSortDir}
+                                onSort={toggleAuditSort}
+                                className="px-4 py-3"
+                            />
+                            <SortableTh
+                                label="Timestamp"
+                                sortKey="created_at"
+                                activeKey={auditSortKey}
+                                direction={auditSortDir}
+                                onSort={toggleAuditSort}
+                                className="px-4 py-3"
+                            />
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                        {snapshot.recent_audits.map((a) => (
+                        {sortedAudits.map((a) => (
                             <tr key={a.id} className="hover:bg-slate-50/70">
                                 <td className="px-4 py-2.5 font-mono text-indigo-700 font-medium">{a.action}</td>
                                 <td className="px-4 py-2.5 text-slate-600">
@@ -250,10 +306,12 @@ export default function MonitoringIndex({ snapshot: initial }: Props) {
                                 <td className="px-4 py-2.5 font-mono text-slate-500">{a.created_at ?? '-'}</td>
                             </tr>
                         ))}
-                        {snapshot.recent_audits.length === 0 && (
+                        {sortedAudits.length === 0 && (
                             <tr>
                                 <td colSpan={3} className="px-4 py-6 text-center text-slate-500">
-                                    No audit logs recorded yet.
+                                    {snapshot.recent_audits.length === 0
+                                        ? 'No audit logs recorded yet.'
+                                        : 'No audit entries match your filter.'}
                                 </td>
                             </tr>
                         )}

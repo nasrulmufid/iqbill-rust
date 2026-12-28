@@ -1,6 +1,7 @@
 import { Link, router } from '@inertiajs/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import QrCodeSvg from '../../../components/QrCodeSvg';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -79,6 +80,14 @@ function formatCountdown(expiresIso: string | null, nowMs: number): { label: str
     };
 }
 
+const PORTAL_PAYMENT_HISTORY_SORT_ACCESSORS = {
+    payment_code: (h: PaymentHistoryRow) => h.payment_code,
+    gateway: (h: PaymentHistoryRow) => h.gateway,
+    amount: (h: PaymentHistoryRow) => Number.parseFloat(h.amount || '0'),
+    status: (h: PaymentHistoryRow) => h.status,
+    time: (h: PaymentHistoryRow) => h.paid_at ?? h.created_at,
+};
+
 export default function PortalInvoiceShow({
     invoice,
     customer,
@@ -93,6 +102,24 @@ export default function PortalInvoiceShow({
     const [creatingSession, setCreatingSession] = useState(false);
     const [checking, setChecking] = useState(false);
     const [nowMs, setNowMs] = useState(() => Date.now());
+    const [historySearch, setHistorySearch] = useState('');
+    const [historyStatus, setHistoryStatus] = useState('');
+
+    const filteredPaymentHistory = useMemo(() => {
+        const q = historySearch.trim().toLowerCase();
+        return payment_history.filter((h) => {
+            if (historyStatus && h.status !== historyStatus) return false;
+            if (!q) return true;
+            return h.payment_code.toLowerCase().includes(q) || h.gateway.toLowerCase().includes(q);
+        });
+    }, [payment_history, historySearch, historyStatus]);
+
+    const {
+        sortedItems: sortedPaymentHistory,
+        sortKey: histSortKey,
+        sortDir: histSortDir,
+        toggleSort: toggleHistSort,
+    } = useClientSort(filteredPaymentHistory, PORTAL_PAYMENT_HISTORY_SORT_ACCESSORS);
 
     const isPaid = invoice.status === 'paid';
     const countdown = formatCountdown(payment?.qris_expires_at ?? null, nowMs);
@@ -262,23 +289,79 @@ export default function PortalInvoiceShow({
 
                     {payment_history.length > 0 && (
                         <div className="rounded-2xl bg-white border border-slate-200/80 shadow-sm overflow-hidden">
-                            <div className="border-b border-slate-100 px-5 py-3.5">
+                            <div className="border-b border-slate-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                                 <h3 className="text-sm font-semibold text-slate-900">Payment Transaction History</h3>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <input
+                                        type="search"
+                                        value={historySearch}
+                                        onChange={(e) => setHistorySearch(e.target.value)}
+                                        placeholder="Filter code or method..."
+                                        className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900"
+                                    />
+                                    <select
+                                        value={historyStatus}
+                                        onChange={(e) => setHistoryStatus(e.target.value)}
+                                        className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                                    >
+                                        <option value="">All Status</option>
+                                        <option value="pending">Pending</option>
+                                        <option value="paid">Paid</option>
+                                        <option value="cancelled">Cancelled</option>
+                                        <option value="expired">Expired</option>
+                                        <option value="failed">Failed</option>
+                                    </select>
+                                </div>
                             </div>
                             <div className="overflow-x-auto">
                                 <table className="min-w-full divide-y divide-slate-100 text-xs">
                                     <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
                                         <tr>
-                                            <th className="px-4 py-2.5">Code</th>
-                                            <th className="px-4 py-2.5">Method</th>
-                                            <th className="px-4 py-2.5">Amount</th>
-                                            <th className="px-4 py-2.5">Status</th>
-                                            <th className="px-4 py-2.5">Time</th>
+                                            <SortableTh
+                                                label="Code"
+                                                sortKey="payment_code"
+                                                activeKey={histSortKey}
+                                                direction={histSortDir}
+                                                onSort={toggleHistSort}
+                                                className="px-4 py-2.5"
+                                            />
+                                            <SortableTh
+                                                label="Method"
+                                                sortKey="gateway"
+                                                activeKey={histSortKey}
+                                                direction={histSortDir}
+                                                onSort={toggleHistSort}
+                                                className="px-4 py-2.5"
+                                            />
+                                            <SortableTh
+                                                label="Amount"
+                                                sortKey="amount"
+                                                activeKey={histSortKey}
+                                                direction={histSortDir}
+                                                onSort={toggleHistSort}
+                                                className="px-4 py-2.5"
+                                            />
+                                            <SortableTh
+                                                label="Status"
+                                                sortKey="status"
+                                                activeKey={histSortKey}
+                                                direction={histSortDir}
+                                                onSort={toggleHistSort}
+                                                className="px-4 py-2.5"
+                                            />
+                                            <SortableTh
+                                                label="Time"
+                                                sortKey="time"
+                                                activeKey={histSortKey}
+                                                direction={histSortDir}
+                                                onSort={toggleHistSort}
+                                                className="px-4 py-2.5"
+                                            />
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
-                                        {payment_history.map((h) => (
-                                            <tr key={h.id}>
+                                        {sortedPaymentHistory.map((h) => (
+                                            <tr key={h.id} className="hover:bg-slate-50/70">
                                                 <td className="px-4 py-2.5 font-mono font-medium text-slate-900">
                                                     {h.payment_code}
                                                 </td>
@@ -294,6 +377,13 @@ export default function PortalInvoiceShow({
                                                 </td>
                                             </tr>
                                         ))}
+                                        {sortedPaymentHistory.length === 0 && (
+                                            <tr>
+                                                <td colSpan={5} className="px-4 py-5 text-center text-slate-500">
+                                                    No payment transactions match your filter.
+                                                </td>
+                                            </tr>
+                                        )}
                                     </tbody>
                                 </table>
                             </div>

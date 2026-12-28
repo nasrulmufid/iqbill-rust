@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { type FormEvent, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import { SortableTh, nextSortDirection } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -23,22 +24,59 @@ type TicketRow = {
 type Props = {
     tickets: TicketRow[];
     pagination: PaginationMeta;
+    search: string;
     status: string;
     priority: string;
+    sort: string;
+    dir: string;
 };
 
 export default function AdminTicketsIndex({
     tickets,
     pagination,
+    search: initialSearch,
     status: initialStatus,
     priority: initialPriority,
+    sort: activeSort,
+    dir: activeDir,
 }: Props) {
+    const [search, setSearch] = useState(initialSearch);
     const [status, setStatus] = useState(initialStatus);
     const [priority, setPriority] = useState(initialPriority);
 
+    const visit = (next: { search?: string; status?: string; priority?: string; sort?: string; dir?: string }) => {
+        const params: Record<string, string> = {};
+        if (next.search) params.search = next.search;
+        if (next.status) params.status = next.status;
+        if (next.priority) params.priority = next.priority;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/admin/tickets', params, { preserveState: true, replace: true });
+    };
+
     const handleFilter = (e: FormEvent) => {
         e.preventDefault();
-        router.get('/admin/tickets', { status, priority }, { preserveState: true, replace: true });
+        visit({ search, status, priority, sort: activeSort, dir: activeDir });
+    };
+
+    const handleReset = () => {
+        setSearch('');
+        setStatus('');
+        setPriority('');
+        router.get('/admin/tickets', {}, { preserveState: true, replace: true });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visit({
+            search: initialSearch,
+            status: initialStatus,
+            priority: initialPriority,
+            sort: key,
+            dir: nextDir,
+        });
     };
 
     return (
@@ -47,6 +85,13 @@ export default function AdminTicketsIndex({
             subtitle="Manage customer trouble tickets, technician claims, and internal notes."
             actions={
                 <form onSubmit={handleFilter} className="flex flex-wrap items-center gap-2">
+                    <input
+                        type="search"
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder="Search ticket #, subject, customer..."
+                        className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
+                    />
                     <select
                         value={status}
                         onChange={(e) => setStatus(e.target.value)}
@@ -75,6 +120,15 @@ export default function AdminTicketsIndex({
                     >
                         Filter
                     </button>
+                    {(initialSearch || initialStatus || initialPriority) && (
+                        <button
+                            type="button"
+                            onClick={handleReset}
+                            className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
+                        >
+                            Reset
+                        </button>
+                    )}
                 </form>
             }
         >
@@ -89,11 +143,41 @@ export default function AdminTicketsIndex({
                         <table className="min-w-full divide-y divide-slate-100 text-sm">
                             <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                 <tr>
-                                    <th className="px-5 py-3.5">Ticket</th>
-                                    <th className="px-5 py-3.5">Customer</th>
-                                    <th className="px-5 py-3.5">Priority</th>
-                                    <th className="px-5 py-3.5">Status</th>
-                                    <th className="px-5 py-3.5">Technician</th>
+                                    <SortableTh
+                                        label="Ticket"
+                                        sortKey="ticket_number"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                    />
+                                    <SortableTh
+                                        label="Customer"
+                                        sortKey="customer_name"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                    />
+                                    <SortableTh
+                                        label="Priority"
+                                        sortKey="priority"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                    />
+                                    <SortableTh
+                                        label="Status"
+                                        sortKey="status"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                    />
+                                    <SortableTh
+                                        label="Technician"
+                                        sortKey="assigned_to"
+                                        activeKey={activeSort}
+                                        direction={activeDir}
+                                        onSort={handleSort}
+                                    />
                                     <th className="px-5 py-3.5 text-right">Actions</th>
                                 </tr>
                             </thead>
@@ -155,7 +239,17 @@ export default function AdminTicketsIndex({
                         </table>
                     </div>
                     <div className="px-5 py-3 border-t border-slate-100">
-                        <Pagination meta={pagination} baseUrl="/admin/tickets" params={{ status, priority }} />
+                        <Pagination
+                            meta={pagination}
+                            baseUrl="/admin/tickets"
+                            params={{
+                                search: initialSearch,
+                                status: initialStatus,
+                                priority: initialPriority,
+                                sort: activeSort,
+                                dir: activeDir,
+                            }}
+                        />
                     </div>
                 </div>
             )}

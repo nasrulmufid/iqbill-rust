@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { type FormEvent, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import { SortableTh, nextSortDirection } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -27,6 +28,8 @@ type Props = {
     pagination: PaginationMeta;
     status: string;
     search: string;
+    sort: string;
+    dir: string;
 };
 
 const STATUS_TABS = [
@@ -42,17 +45,35 @@ export default function PortalInvoicesIndex({
     pagination,
     status: initialStatus,
     search: initialSearch,
+    sort: activeSort,
+    dir: activeDir,
 }: Props) {
     const [search, setSearch] = useState(initialSearch);
     const unpaidNum = Number(summary.unpaid_amount || 0);
 
+    const visit = (next: { status?: string; search?: string; sort?: string; dir?: string }) => {
+        const params: Record<string, string> = {};
+        if (next.status) params.status = next.status;
+        if (next.search) params.search = next.search;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/portal/invoices', params, { preserveState: true, replace: true });
+    };
+
     const switchStatus = (nextStatus: string) => {
-        router.get('/portal/invoices', { status: nextStatus, search }, { preserveState: true, replace: true });
+        visit({ status: nextStatus, search, sort: activeSort, dir: activeDir });
     };
 
     const handleSearch = (e: FormEvent) => {
         e.preventDefault();
-        router.get('/portal/invoices', { status: initialStatus, search }, { preserveState: true, replace: true });
+        visit({ status: initialStatus, search, sort: activeSort, dir: activeDir });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visit({ status: initialStatus, search: initialSearch, sort: key, dir: nextDir });
     };
 
     return (
@@ -114,7 +135,7 @@ export default function PortalInvoicesIndex({
                             type="search"
                             value={search}
                             onChange={(e) => setSearch(e.target.value)}
-                            placeholder="Search invoice no..."
+                            placeholder="Search invoice no or package..."
                             className="rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-mono text-slate-900"
                         />
                         <button
@@ -138,12 +159,54 @@ export default function PortalInvoicesIndex({
                             <table className="min-w-full divide-y divide-slate-100 text-sm">
                                 <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                     <tr>
-                                        <th className="px-6 py-3.5">Invoice No.</th>
-                                        <th className="px-6 py-3.5">Package</th>
-                                        <th className="px-6 py-3.5">Service Period</th>
-                                        <th className="px-6 py-3.5">Due Date</th>
-                                        <th className="px-6 py-3.5">Total</th>
-                                        <th className="px-6 py-3.5">Status</th>
+                                        <SortableTh
+                                            label="Invoice No."
+                                            sortKey="invoice_number"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Package"
+                                            sortKey="package_name"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Service Period"
+                                            sortKey="billing_period_start"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Due Date"
+                                            sortKey="due_date"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Total"
+                                            sortKey="total_amount"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3.5"
+                                        />
+                                        <SortableTh
+                                            label="Status"
+                                            sortKey="status"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3.5"
+                                        />
                                         <th className="px-6 py-3.5 text-right">Actions</th>
                                     </tr>
                                 </thead>
@@ -219,7 +282,12 @@ export default function PortalInvoicesIndex({
                             <Pagination
                                 meta={pagination}
                                 baseUrl="/portal/invoices"
-                                params={{ status: initialStatus, search }}
+                                params={{
+                                    status: initialStatus,
+                                    search: initialSearch,
+                                    sort: activeSort,
+                                    dir: activeDir,
+                                }}
                             />
                         </div>
                     </div>

@@ -2,6 +2,7 @@ import { router, useForm } from '@inertiajs/react';
 import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -80,13 +81,45 @@ function formatRupiah(v: string | number): string {
     return `Rp ${new Intl.NumberFormat('id-ID').format(Number.isFinite(n) ? n : 0)}`;
 }
 
+const PACKAGE_SORT_ACCESSORS = {
+    name: (p: PackageRow) => p.name,
+    speed: (p: PackageRow) => p.speed_download_mbps,
+    routers: (p: PackageRow) => p.router_ids.length,
+    price: (p: PackageRow) => Number.parseFloat(p.price || '0'),
+    status: (p: PackageRow) => (p.is_active ? 'active' : 'inactive'),
+};
+
 export default function PackagesIndex({ packages, routers }: Props) {
     const [editing, setEditing] = useState<PackageRow | null>(null);
     const [showForm, setShowForm] = useState(false);
+    const [search, setSearch] = useState('');
+    const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
 
     const form = useForm({ ...EMPTY_FORM });
 
     const routersById = useMemo(() => new Map(routers.map((r) => [r.id, r])), [routers]);
+
+    const filteredPackages = useMemo(() => {
+        const q = search.trim().toLowerCase();
+        return packages.filter((pkg) => {
+            if (statusFilter === 'active' && !pkg.is_active) return false;
+            if (statusFilter === 'inactive' && pkg.is_active) return false;
+            if (!q) return true;
+            return (
+                pkg.name.toLowerCase().includes(q) ||
+                pkg.code.toLowerCase().includes(q) ||
+                pkg.mikrotik_profile_name.toLowerCase().includes(q) ||
+                pkg.mikrotik_rate_limit.toLowerCase().includes(q)
+            );
+        });
+    }, [packages, search, statusFilter]);
+
+    const {
+        sortedItems: sortedPackages,
+        sortKey,
+        sortDir,
+        toggleSort,
+    } = useClientSort(filteredPackages, PACKAGE_SORT_ACCESSORS);
 
     const openCreate = () => {
         setEditing(null);
@@ -220,124 +253,197 @@ export default function PackagesIndex({ packages, routers }: Props) {
                 </button>
             }
         >
-            {packages.length === 0 ? (
-                <EmptyState
-                    title="No internet packages yet"
-                    description="Create your first service package with MikroTik PPPoE profile and monthly pricing."
-                    action={
-                        <button
-                            type="button"
-                            onClick={openCreate}
-                            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+            <div className="space-y-4">
+                {packages.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                        <input
+                            type="search"
+                            value={search}
+                            onChange={(e) => setSearch(e.target.value)}
+                            placeholder="Filter package name, code, PPPoE profile, or rate limit..."
+                            className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
+                        />
+                        <select
+                            value={statusFilter}
+                            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
                         >
-                            + Add Package
-                        </button>
-                    }
-                />
-            ) : (
-                <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
-                    <div className="overflow-x-auto">
-                        <table className="min-w-full divide-y divide-slate-100 text-sm">
-                            <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
-                                <tr>
-                                    <th className="px-5 py-3.5">Package</th>
-                                    <th className="px-5 py-3.5">Profile &amp; Speed</th>
-                                    <th className="px-5 py-3.5">MikroTik Routers</th>
-                                    <th className="px-5 py-3.5">Price</th>
-                                    <th className="px-5 py-3.5">Status</th>
-                                    <th className="px-5 py-3.5 text-right">Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                                {packages.map((pkg) => (
-                                    <tr key={pkg.id} className="hover:bg-slate-50/70">
-                                        <td className="px-5 py-3.5">
-                                            <p className="font-semibold text-slate-900">{pkg.name}</p>
-                                            <p className="font-mono text-xs text-slate-500">
-                                                {pkg.code} &middot; {pkg.service_type.toUpperCase()}
-                                            </p>
-                                            {pkg.description && (
-                                                <p className="mt-0.5 text-xs text-slate-400 truncate max-w-xs">
-                                                    {pkg.description}
-                                                </p>
-                                            )}
-                                        </td>
-                                        <td className="px-5 py-3.5 space-y-1">
-                                            <div className="flex flex-wrap items-center gap-1.5">
-                                                <span className="font-mono text-xs font-semibold text-slate-800">
-                                                    {pkg.mikrotik_profile_name}
-                                                </span>
-                                                {pkg.burst_enabled && (
-                                                    <span className="rounded-full bg-violet-50 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700 ring-1 ring-violet-200">
-                                                        Burst
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <p className="text-xs text-slate-600">
-                                                &darr; {pkg.speed_download_mbps}M / &uarr; {pkg.speed_upload_mbps}M
-                                            </p>
-                                            <p className="font-mono text-[11px] text-indigo-700">
-                                                {pkg.mikrotik_rate_limit}
-                                            </p>
-                                        </td>
-                                        <td className="px-5 py-3.5">
-                                            {pkg.router_ids.length === 0 ? (
-                                                <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
-                                                    All Routers
-                                                </span>
-                                            ) : (
-                                                <div className="flex flex-wrap gap-1 max-w-xs">
-                                                    {pkg.router_ids.map((rid) => {
-                                                        const r = routersById.get(rid);
-                                                        return (
-                                                            <span
-                                                                key={rid}
-                                                                title={r?.host}
-                                                                className={`inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                                                                    r?.is_active
-                                                                        ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200'
-                                                                        : 'bg-slate-100 text-slate-500'
-                                                                }`}
-                                                            >
-                                                                {r?.name ?? `#${rid}`}
-                                                            </span>
-                                                        );
-                                                    })}
-                                                </div>
-                                            )}
-                                        </td>
-                                        <td className="px-5 py-3.5 whitespace-nowrap">
-                                            <p className="font-semibold text-slate-900">{formatRupiah(pkg.price)}</p>
-                                            <p className="text-xs text-slate-500">VAT {pkg.tax_rate}%</p>
-                                        </td>
-                                        <td className="px-5 py-3.5">
-                                            <StatusBadge status={pkg.is_active ? 'active' : 'inactive'} />
-                                        </td>
-                                        <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                                            <div className="inline-flex items-center gap-1.5">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => openEdit(pkg)}
-                                                    className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200 transition cursor-pointer"
-                                                >
-                                                    Edit
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleDelete(pkg)}
-                                                    className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
-                                                >
-                                                    Delete
-                                                </button>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                            <option value="all">All Statuses</option>
+                            <option value="active">Active</option>
+                            <option value="inactive">Inactive</option>
+                        </select>
+                        {(search || statusFilter !== 'all') && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setSearch('');
+                                    setStatusFilter('all');
+                                }}
+                                className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
+                            >
+                                Reset
+                            </button>
+                        )}
                     </div>
-                </div>
-            )}
+                )}
+
+                {sortedPackages.length === 0 ? (
+                    <EmptyState
+                        title={packages.length === 0 ? 'No internet packages yet' : 'No matching packages'}
+                        description={
+                            packages.length === 0
+                                ? 'Create your first service package with MikroTik PPPoE profile and monthly pricing.'
+                                : 'Adjust your search keyword or status filter.'
+                        }
+                        action={
+                            packages.length === 0 ? (
+                                <button
+                                    type="button"
+                                    onClick={openCreate}
+                                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+                                >
+                                    + Add Package
+                                </button>
+                            ) : undefined
+                        }
+                    />
+                ) : (
+                    <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
+                        <div className="overflow-x-auto">
+                            <table className="min-w-full divide-y divide-slate-100 text-sm">
+                                <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                                    <tr>
+                                        <SortableTh
+                                            label="Package"
+                                            sortKey="name"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <SortableTh
+                                            label="Profile & Speed"
+                                            sortKey="speed"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <SortableTh
+                                            label="MikroTik Routers"
+                                            sortKey="routers"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <SortableTh
+                                            label="Price"
+                                            sortKey="price"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <SortableTh
+                                            label="Status"
+                                            sortKey="status"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <th className="px-5 py-3.5 text-right">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                    {sortedPackages.map((pkg) => (
+                                        <tr key={pkg.id} className="hover:bg-slate-50/70">
+                                            <td className="px-5 py-3.5">
+                                                <p className="font-semibold text-slate-900">{pkg.name}</p>
+                                                <p className="font-mono text-xs text-slate-500">
+                                                    {pkg.code} &middot; {pkg.service_type.toUpperCase()}
+                                                </p>
+                                                {pkg.description && (
+                                                    <p className="mt-0.5 text-xs text-slate-400 truncate max-w-xs">
+                                                        {pkg.description}
+                                                    </p>
+                                                )}
+                                            </td>
+                                            <td className="px-5 py-3.5 space-y-1">
+                                                <div className="flex flex-wrap items-center gap-1.5">
+                                                    <span className="font-mono text-xs font-semibold text-slate-800">
+                                                        {pkg.mikrotik_profile_name}
+                                                    </span>
+                                                    {pkg.burst_enabled && (
+                                                        <span className="rounded-full bg-violet-50 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700 ring-1 ring-violet-200">
+                                                            Burst
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <p className="text-xs text-slate-600">
+                                                    &darr; {pkg.speed_download_mbps}M / &uarr; {pkg.speed_upload_mbps}M
+                                                </p>
+                                                <p className="font-mono text-[11px] text-indigo-700">
+                                                    {pkg.mikrotik_rate_limit}
+                                                </p>
+                                            </td>
+                                            <td className="px-5 py-3.5">
+                                                {pkg.router_ids.length === 0 ? (
+                                                    <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                                                        All Routers
+                                                    </span>
+                                                ) : (
+                                                    <div className="flex flex-wrap gap-1 max-w-xs">
+                                                        {pkg.router_ids.map((rid) => {
+                                                            const r = routersById.get(rid);
+                                                            return (
+                                                                <span
+                                                                    key={rid}
+                                                                    title={r?.host}
+                                                                    className={`inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                                                        r?.is_active
+                                                                            ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200'
+                                                                            : 'bg-slate-100 text-slate-500'
+                                                                    }`}
+                                                                >
+                                                                    {r?.name ?? `#${rid}`}
+                                                                </span>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                )}
+                                            </td>
+                                            <td className="px-5 py-3.5 whitespace-nowrap">
+                                                <p className="font-semibold text-slate-900">
+                                                    {formatRupiah(pkg.price)}
+                                                </p>
+                                                <p className="text-xs text-slate-500">VAT {pkg.tax_rate}%</p>
+                                            </td>
+                                            <td className="px-5 py-3.5">
+                                                <StatusBadge status={pkg.is_active ? 'active' : 'inactive'} />
+                                            </td>
+                                            <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                                                <div className="inline-flex items-center gap-1.5">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => openEdit(pkg)}
+                                                        className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200 transition cursor-pointer"
+                                                    >
+                                                        Edit
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDelete(pkg)}
+                                                        className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
+                                                    >
+                                                        Delete
+                                                    </button>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                )}
+            </div>
 
             {/* Add / Edit Package Modal — Exact iqbill-php layout */}
             <Modal

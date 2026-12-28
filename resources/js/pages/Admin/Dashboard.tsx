@@ -1,5 +1,6 @@
 import { Link, router } from '@inertiajs/react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { SortableTh, useClientSort } from '../../components/SortableTable';
 import StatusBadge from '../../components/StatusBadge';
 import AppLayout, { notifyCopy } from '../../layouts/AppLayout';
 
@@ -86,6 +87,13 @@ function compactRp(val: number): string {
     return String(Math.round(val));
 }
 
+const RECENT_INVOICE_SORT_ACCESSORS = {
+    invoice_number: (inv: RecentInvoiceRow) => inv.invoice_number,
+    customer_name: (inv: RecentInvoiceRow) => inv.customer_name,
+    total_amount: (inv: RecentInvoiceRow) => Number.parseFloat(inv.total_amount || '0'),
+    status: (inv: RecentInvoiceRow) => inv.status,
+};
+
 export default function AdminDashboard({
     metrics,
     monthly_revenue,
@@ -100,6 +108,28 @@ export default function AdminDashboard({
     const [hoveredRev, setHoveredRev] = useState<MonthlyRevenuePoint | null>(null);
     const [hoveredCust, setHoveredCust] = useState<MonthlyCustomerPoint | null>(null);
     const [runningTask, setRunningTask] = useState<SchedulerTaskKey | null>(null);
+    const [invoiceSearch, setInvoiceSearch] = useState('');
+    const [invoiceStatus, setInvoiceStatus] = useState('');
+
+    const filteredRecentInvoices = useMemo(() => {
+        const q = invoiceSearch.trim().toLowerCase();
+        return recent_invoices.filter((inv) => {
+            if (invoiceStatus && inv.status !== invoiceStatus) return false;
+            if (!q) return true;
+            return (
+                inv.invoice_number.toLowerCase().includes(q) ||
+                inv.customer_name.toLowerCase().includes(q) ||
+                inv.customer_code.toLowerCase().includes(q)
+            );
+        });
+    }, [recent_invoices, invoiceSearch, invoiceStatus]);
+
+    const {
+        sortedItems: sortedRecentInvoices,
+        sortKey: invSortKey,
+        sortDir: invSortDir,
+        toggleSort: toggleInvSort,
+    } = useClientSort(filteredRecentInvoices, RECENT_INVOICE_SORT_ACCESSORS);
 
     const revSlice = monthly_revenue.slice(-revRange);
     const revValues = revSlice.map((p) => (revMode === 'net' ? p.net : p.gross));
@@ -787,25 +817,76 @@ export default function AdminDashboard({
             {/* Bottom Row: Recent Invoices & Quick Shortcuts */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <div className="lg:col-span-2 rounded-2xl bg-white border border-slate-200/80 shadow-sm overflow-hidden">
-                    <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-4">
                         <h3 className="text-sm font-semibold text-slate-900">Recent Invoices</h3>
-                        <Link href="/admin/invoices" className="text-xs font-semibold text-indigo-600 hover:underline">
-                            View all →
-                        </Link>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <input
+                                type="search"
+                                value={invoiceSearch}
+                                onChange={(e) => setInvoiceSearch(e.target.value)}
+                                placeholder="Filter invoice or customer..."
+                                className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900"
+                            />
+                            <select
+                                value={invoiceStatus}
+                                onChange={(e) => setInvoiceStatus(e.target.value)}
+                                className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                            >
+                                <option value="">All Status</option>
+                                <option value="unpaid">Unpaid</option>
+                                <option value="overdue">Overdue</option>
+                                <option value="paid">Paid</option>
+                                <option value="cancelled">Cancelled</option>
+                            </select>
+                            <Link
+                                href="/admin/invoices"
+                                className="text-xs font-semibold text-indigo-600 hover:underline whitespace-nowrap"
+                            >
+                                View all →
+                            </Link>
+                        </div>
                     </div>
                     <div className="overflow-x-auto">
                         <table className="min-w-full divide-y divide-slate-100 text-sm">
                             <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                                 <tr>
-                                    <th className="px-4 py-3">Invoice</th>
-                                    <th className="px-4 py-3">Customer</th>
-                                    <th className="px-4 py-3">Total</th>
-                                    <th className="px-4 py-3">Status</th>
+                                    <SortableTh
+                                        label="Invoice"
+                                        sortKey="invoice_number"
+                                        activeKey={invSortKey}
+                                        direction={invSortDir}
+                                        onSort={toggleInvSort}
+                                        className="px-4 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Customer"
+                                        sortKey="customer_name"
+                                        activeKey={invSortKey}
+                                        direction={invSortDir}
+                                        onSort={toggleInvSort}
+                                        className="px-4 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Total"
+                                        sortKey="total_amount"
+                                        activeKey={invSortKey}
+                                        direction={invSortDir}
+                                        onSort={toggleInvSort}
+                                        className="px-4 py-3"
+                                    />
+                                    <SortableTh
+                                        label="Status"
+                                        sortKey="status"
+                                        activeKey={invSortKey}
+                                        direction={invSortDir}
+                                        onSort={toggleInvSort}
+                                        className="px-4 py-3"
+                                    />
                                     <th className="px-4 py-3 text-right">Action</th>
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                                {recent_invoices.map((inv) => (
+                                {sortedRecentInvoices.map((inv) => (
                                     <tr key={inv.id} className="hover:bg-slate-50/70">
                                         <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900">
                                             {inv.invoice_number}
@@ -838,10 +919,12 @@ export default function AdminDashboard({
                                         </td>
                                     </tr>
                                 ))}
-                                {recent_invoices.length === 0 && (
+                                {sortedRecentInvoices.length === 0 && (
                                     <tr>
                                         <td colSpan={5} className="px-4 py-8 text-center text-xs text-slate-500">
-                                            No invoices generated yet.
+                                            {recent_invoices.length === 0
+                                                ? 'No invoices generated yet.'
+                                                : 'No recent invoices match your filter.'}
                                         </td>
                                     </tr>
                                 )}

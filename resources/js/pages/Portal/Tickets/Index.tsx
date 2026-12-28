@@ -1,7 +1,8 @@
-import { Link, useForm } from '@inertiajs/react';
-import type { FormEvent } from 'react';
+import { Link, router, useForm } from '@inertiajs/react';
+import { type FormEvent, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import { SortableTh, nextSortDirection } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 
@@ -22,12 +23,31 @@ type Props = {
     subscriptions: { id: number; label: string }[];
     has_customer: boolean;
     pagination: PaginationMeta;
+    search: string;
+    status: string;
+    category: string;
+    sort: string;
+    dir: string;
 };
 
 const LABEL_CLS = 'block text-xs font-medium text-slate-600';
 const INPUT_CLS = 'mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900';
 
-export default function PortalTicketsIndex({ tickets, subscriptions, has_customer, pagination }: Props) {
+export default function PortalTicketsIndex({
+    tickets,
+    subscriptions,
+    has_customer,
+    pagination,
+    search: initialSearch,
+    status: initialStatus,
+    category: initialCategory,
+    sort: activeSort,
+    dir: activeDir,
+}: Props) {
+    const [search, setSearch] = useState(initialSearch);
+    const [status, setStatus] = useState(initialStatus);
+    const [category, setCategory] = useState(initialCategory);
+
     const form = useForm({
         subscription_id: subscriptions[0]?.id?.toString() ?? '',
         category: 'gangguan',
@@ -35,6 +55,41 @@ export default function PortalTicketsIndex({ tickets, subscriptions, has_custome
         subject: '',
         description: '',
     });
+
+    const visit = (next: { search?: string; status?: string; category?: string; sort?: string; dir?: string }) => {
+        const params: Record<string, string> = {};
+        if (next.search) params.search = next.search;
+        if (next.status) params.status = next.status;
+        if (next.category) params.category = next.category;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/portal/tickets', params, { preserveState: true, replace: true });
+    };
+
+    const handleFilter = (e: FormEvent) => {
+        e.preventDefault();
+        visit({ search, status, category, sort: activeSort, dir: activeDir });
+    };
+
+    const handleReset = () => {
+        setSearch('');
+        setStatus('');
+        setCategory('');
+        router.get('/portal/tickets', {}, { preserveState: true, replace: true });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visit({
+            search: initialSearch,
+            status: initialStatus,
+            category: initialCategory,
+            sort: key,
+            dir: nextDir,
+        });
+    };
 
     const handleSubmit = (e: FormEvent) => {
         e.preventDefault();
@@ -138,11 +193,61 @@ export default function PortalTicketsIndex({ tickets, subscriptions, has_custome
                 )}
 
                 {/* Right 2-Column Ticket Table */}
-                <div className={has_customer ? 'lg:col-span-2' : 'lg:col-span-3'}>
+                <div className={`${has_customer ? 'lg:col-span-2' : 'lg:col-span-3'} space-y-4`}>
+                    <form
+                        onSubmit={handleFilter}
+                        className="rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-sm flex flex-wrap items-center gap-2"
+                    >
+                        <input
+                            type="search"
+                            value={search}
+                            onChange={(e) => setSearch(e.target.value)}
+                            placeholder="Search ticket # or subject..."
+                            className="flex-1 min-w-[160px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
+                        />
+                        <select
+                            value={category}
+                            onChange={(e) => setCategory(e.target.value)}
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800"
+                        >
+                            <option value="">All Categories</option>
+                            <option value="gangguan">Service Outage</option>
+                            <option value="tagihan">Billing</option>
+                            <option value="pemasangan">Installation</option>
+                            <option value="lainnya">Other</option>
+                        </select>
+                        <select
+                            value={status}
+                            onChange={(e) => setStatus(e.target.value)}
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800"
+                        >
+                            <option value="">All Statuses</option>
+                            <option value="open">OPEN</option>
+                            <option value="in_progress">IN PROGRESS</option>
+                            <option value="resolved">RESOLVED</option>
+                            <option value="closed">CLOSED</option>
+                        </select>
+                        <button
+                            type="submit"
+                            className="rounded-xl bg-slate-800 hover:bg-slate-900 px-3.5 py-1.5 text-sm font-semibold text-white cursor-pointer"
+                        >
+                            Filter
+                        </button>
+                        {(initialSearch || initialStatus || initialCategory) && (
+                            <button
+                                type="button"
+                                onClick={handleReset}
+                                className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-sm font-semibold text-slate-600 cursor-pointer"
+                            >
+                                Reset
+                            </button>
+                        )}
+                    </form>
+
                     {tickets.length === 0 ? (
                         <EmptyState
-                            title="No support tickets yet"
-                            description="If you have connection or billing issues, create a new ticket using the form on the left."
+                            title="No support tickets found"
+                            description="No tickets match your filter, or create a new ticket using the form on the left."
                         />
                     ) : (
                         <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
@@ -150,9 +255,30 @@ export default function PortalTicketsIndex({ tickets, subscriptions, has_custome
                                 <table className="min-w-full divide-y divide-slate-100 text-sm">
                                     <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                         <tr>
-                                            <th className="px-5 py-3">Ticket</th>
-                                            <th className="px-5 py-3">Category</th>
-                                            <th className="px-5 py-3">Status</th>
+                                            <SortableTh
+                                                label="Ticket"
+                                                sortKey="ticket_number"
+                                                activeKey={activeSort}
+                                                direction={activeDir}
+                                                onSort={handleSort}
+                                                className="px-5 py-3"
+                                            />
+                                            <SortableTh
+                                                label="Category"
+                                                sortKey="category"
+                                                activeKey={activeSort}
+                                                direction={activeDir}
+                                                onSort={handleSort}
+                                                className="px-5 py-3"
+                                            />
+                                            <SortableTh
+                                                label="Status"
+                                                sortKey="status"
+                                                activeKey={activeSort}
+                                                direction={activeDir}
+                                                onSort={handleSort}
+                                                className="px-5 py-3"
+                                            />
                                             <th className="px-5 py-3 text-right">Actions</th>
                                         </tr>
                                     </thead>
@@ -186,7 +312,17 @@ export default function PortalTicketsIndex({ tickets, subscriptions, has_custome
                                 </table>
                             </div>
                             <div className="px-5 py-3 border-t border-slate-100">
-                                <Pagination meta={pagination} baseUrl="/portal/tickets" />
+                                <Pagination
+                                    meta={pagination}
+                                    baseUrl="/portal/tickets"
+                                    params={{
+                                        search: initialSearch,
+                                        status: initialStatus,
+                                        category: initialCategory,
+                                        sort: activeSort,
+                                        dir: activeDir,
+                                    }}
+                                />
                             </div>
                         </div>
                     )}

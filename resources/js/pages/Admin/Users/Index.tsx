@@ -1,7 +1,8 @@
 import { router, useForm, usePage } from '@inertiajs/react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout from '../../../layouts/AppLayout';
 import type { SharedProps, UserRole } from '../../../types';
@@ -41,14 +42,33 @@ const EMPTY_FORM = {
     must_change_password: false,
 };
 
+const USER_SORT_ACCESSORS = {
+    name: (u: UserRow) => u.name,
+    role: (u: UserRow) => u.role,
+    status: (u: UserRow) => (u.is_active ? 'active' : 'inactive'),
+};
+
 export default function UsersIndex({ users, filters }: Props) {
     const { auth } = usePage<SharedProps>().props;
     const [search, setSearch] = useState(filters.search);
     const [roleFilter, setRoleFilter] = useState(filters.role);
+    const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
     const [showForm, setShowForm] = useState(false);
     const [editing, setEditing] = useState<UserRow | null>(null);
 
     const form = useForm({ ...EMPTY_FORM });
+
+    const filteredUsers = useMemo(() => {
+        if (statusFilter === 'all') return users;
+        return users.filter((u) => (statusFilter === 'active' ? u.is_active : !u.is_active));
+    }, [users, statusFilter]);
+
+    const {
+        sortedItems: sortedUsers,
+        sortKey,
+        sortDir,
+        toggleSort,
+    } = useClientSort(filteredUsers, USER_SORT_ACCESSORS);
 
     const applyFilter = (e: FormEvent) => {
         e.preventDefault();
@@ -58,6 +78,7 @@ export default function UsersIndex({ users, filters }: Props) {
     const resetFilter = () => {
         setSearch('');
         setRoleFilter('all');
+        setStatusFilter('all');
         router.get('/admin/users', {}, { preserveState: true });
     };
 
@@ -136,7 +157,7 @@ export default function UsersIndex({ users, filters }: Props) {
                         type="text"
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Search name or email..."
+                        placeholder="Search name, username, or email..."
                         className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
                     />
                     <select
@@ -150,13 +171,22 @@ export default function UsersIndex({ users, filters }: Props) {
                         <option value="noc">NOC</option>
                         <option value="customer">CUSTOMER</option>
                     </select>
+                    <select
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+                        className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
+                    >
+                        <option value="all">All Statuses</option>
+                        <option value="active">Active</option>
+                        <option value="inactive">Inactive</option>
+                    </select>
                     <button
                         type="submit"
                         className="rounded-xl bg-slate-800 hover:bg-slate-900 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
                     >
                         Filter
                     </button>
-                    {(filters.search || (filters.role && filters.role !== 'all')) && (
+                    {(filters.search || (filters.role && filters.role !== 'all') || statusFilter !== 'all') && (
                         <button
                             type="button"
                             onClick={resetFilter}
@@ -168,10 +198,10 @@ export default function UsersIndex({ users, filters }: Props) {
                 </form>
 
                 {/* Users Table */}
-                {users.length === 0 ? (
+                {sortedUsers.length === 0 ? (
                     <EmptyState
                         title="No users found"
-                        description="No user accounts match your search or role filter."
+                        description="No user accounts match your search, role, or status filter."
                         action={
                             <button
                                 type="button"
@@ -188,14 +218,32 @@ export default function UsersIndex({ users, filters }: Props) {
                             <table className="min-w-full divide-y divide-slate-100 text-sm">
                                 <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                                     <tr>
-                                        <th className="px-5 py-3.5">User</th>
-                                        <th className="px-5 py-3.5">Role</th>
-                                        <th className="px-5 py-3.5">Status</th>
+                                        <SortableTh
+                                            label="User"
+                                            sortKey="name"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <SortableTh
+                                            label="Role"
+                                            sortKey="role"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
+                                        <SortableTh
+                                            label="Status"
+                                            sortKey="status"
+                                            activeKey={sortKey}
+                                            direction={sortDir}
+                                            onSort={toggleSort}
+                                        />
                                         <th className="px-5 py-3.5 text-right">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
-                                    {users.map((u) => {
+                                    {sortedUsers.map((u) => {
                                         const isSelf = auth.user?.id === u.id;
                                         return (
                                             <tr key={u.id} className="hover:bg-slate-50/70">

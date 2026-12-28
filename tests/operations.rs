@@ -1,26 +1,18 @@
 use app::actions::spreadsheets;
 use app::models::{
-    Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, Payment, PaymentStatus,
-    Subscription, SubscriptionStatus, User,
+    Customer, Invoice, InvoiceStatus, MikrotikRouter, Package, Payment, PaymentStatus, Subscription,
+    SubscriptionStatus, User,
 };
 use laravel::model::create;
 use laravel::testing::prelude::*;
 
 #[laravel::test]
-async fn noc_can_manage_packages_and_routers_while_finance_is_forbidden(
-    app: Application,
-) -> laravel::Result<()> {
+async fn noc_can_manage_packages_and_routers_while_finance_is_forbidden(app: Application) -> laravel::Result<()> {
     let noc = User::factory().noc().create().await?;
     let finance = User::factory().finance().create().await?;
 
-    app.get("/admin/packages")
-        .acting_as(&finance)
-        .await
-        .assert_forbidden();
-    app.get("/admin/routers")
-        .acting_as(&finance)
-        .await
-        .assert_forbidden();
+    app.get("/admin/packages").acting_as(&finance).await.assert_forbidden();
+    app.get("/admin/routers").acting_as(&finance).await.assert_forbidden();
 
     app.post("/admin/routers")
         .acting_as(&noc)
@@ -69,10 +61,7 @@ async fn noc_can_manage_packages_and_routers_while_finance_is_forbidden(
 
     let edited_router = MikrotikRouter::find_or_fail(router.id).await?;
     assert_eq!(edited_router.name, "NAS-CORE-01-EDITED");
-    assert_eq!(
-        edited_router.password_encrypted.as_str(),
-        "super-secret-router-pass"
-    );
+    assert_eq!(edited_router.password_encrypted.as_str(), "super-secret-router-pass");
 
     app.post("/admin/packages")
         .acting_as(&noc)
@@ -229,26 +218,15 @@ async fn customer_spreadsheet_export_template_import_and_formula_neutralization(
     })
     .await?;
 
-    assert_eq!(
-        spreadsheets::neutralize_spreadsheet_cell("=SUM(A1:A2)"),
-        "'=SUM(A1:A2)"
-    );
-    assert_eq!(
-        spreadsheets::neutralize_spreadsheet_cell("Normal Name"),
-        "Normal Name"
-    );
+    assert_eq!(spreadsheets::neutralize_spreadsheet_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+    assert_eq!(spreadsheets::neutralize_spreadsheet_cell("Normal Name"), "Normal Name");
 
     let export_res = app.get("/admin/customers/export").acting_as(&admin).await;
     export_res.assert_ok();
     assert!(export_res.text().starts_with("PK"));
 
-    let tpl_res = app
-        .get("/admin/customers/import-template")
-        .acting_as(&admin)
-        .await;
-    tpl_res
-        .assert_ok()
-        .assert_download("customer-import-template.xlsx");
+    let tpl_res = app.get("/admin/customers/import-template").acting_as(&admin).await;
+    tpl_res.assert_ok().assert_download("customer-import-template.xlsx");
     assert!(tpl_res.text().starts_with("PK"));
 
     let csv_data = b"customer_code,full_name,phone_whatsapp,email,installation_address\nCUST-IMP-01,Siti Rahma,081399988877,siti@example.com,Jl. Melati 9\n";
@@ -365,10 +343,7 @@ async fn customer_migration_import_with_expired_day_handles_isolation_h7_and_rei
     assert_eq!(paid_inv.status, InvoiceStatus::Paid);
     let restored_sub = Subscription::find_or_fail(sub_isolir.id).await?;
     assert_eq!(restored_sub.status, SubscriptionStatus::Active);
-    assert_eq!(
-        restored_sub.next_billing_date,
-        billing::add_month_no_overflow(today)
-    );
+    assert_eq!(restored_sub.next_billing_date, billing::add_month_no_overflow(today));
 
     // 2. Within H-7 -> Active + Unpaid invoice with due_date = within_h7
     let sub_h7 = Subscription::query()
@@ -466,8 +441,7 @@ async fn customer_migration_import_with_expired_day_handles_isolation_h7_and_rei
         expired_past.day() as u8,
     )
     .unwrap();
-    ws.write_datetime_with_format(1, 7, &excel_dt, &date_fmt)
-        .unwrap();
+    ws.write_datetime_with_format(1, 7, &excel_dt, &date_fmt).unwrap();
     let xlsx_bytes = wb.save_to_buffer().unwrap();
 
     let xls_res = spreadsheets::import_customers("xlsx", &xlsx_bytes).await?;
@@ -580,9 +554,7 @@ async fn customer_import_reports_validation_failures_without_orphans_and_prevent
 }
 
 #[laravel::test]
-async fn pppoe_static_ip_validation_checks_availability_and_blocks_duplicates(
-    app: Application,
-) -> laravel::Result<()> {
+async fn pppoe_static_ip_validation_checks_availability_and_blocks_duplicates(app: Application) -> laravel::Result<()> {
     let _queue = laravel::queue::fake();
 
     let noc = User::factory().noc().create().await?;
@@ -669,12 +641,7 @@ async fn pppoe_static_ip_validation_checks_availability_and_blocks_duplicates(
     assert_eq!(taken_body["conflict"]["customer_code"], "IQ20260001");
     assert_eq!(taken_body["conflict"]["service_username"], "budi.pppoe");
     assert_eq!(taken_body["conflict"]["router_name"], "NAS-PPPOE-01");
-    assert!(
-        taken_body["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Budi Santoso")
-    );
+    assert!(taken_body["message"].as_str().unwrap_or("").contains("Budi Santoso"));
 
     // 5. Same IP excluding own subscription is available
     let own_body: serde_json::Value = app
@@ -728,9 +695,7 @@ async fn pppoe_static_ip_validation_checks_availability_and_blocks_duplicates(
         .assert_unprocessable()
         .assert_invalid(&["static_ip_address"])
         .json();
-    let cust_err_msg = cust_err["errors"]["static_ip_address"][0]
-        .as_str()
-        .unwrap_or("");
+    let cust_err_msg = cust_err["errors"]["static_ip_address"][0].as_str().unwrap_or("");
     assert!(
         cust_err_msg.contains("Budi Santoso") && cust_err_msg.contains("budi.pppoe"),
         "expected conflict details in error message, got: {cust_err_msg}"
@@ -927,41 +892,36 @@ async fn customer_detail_shows_pppoe_ip_and_mikrotik_ip_sync_pulls_manual_remote
     }
 
     let reloaded_manual = Subscription::find_or_fail(sub_manual.id).await?;
-    assert_eq!(
-        reloaded_manual.static_ip_address.as_deref(),
-        Some("172.2.1.40")
-    );
+    assert_eq!(reloaded_manual.static_ip_address.as_deref(), Some("172.2.1.40"));
 
     // 2. Router-wide Sync IP pulls bulk.user, skips conflict.user (duplicate of manual.user)
     {
-        let _http = client::fake()
-            .with("*10.88.0.1*/rest/ppp/active", json!([]))
-            .with(
-                "*10.88.0.1*/rest/ppp/secret",
-                json!([
-                    {
-                        ".id": "*1",
-                        "name": "manual.user",
-                        "profile": "default",
-                        "remote-address": "172.2.1.40",
-                        "disabled": "false"
-                    },
-                    {
-                        ".id": "*2",
-                        "name": "bulk.user",
-                        "profile": "default",
-                        "remote-address": "172.2.1.41",
-                        "disabled": "false"
-                    },
-                    {
-                        ".id": "*3",
-                        "name": "conflict.user",
-                        "profile": "default",
-                        "remote-address": "172.2.1.40",
-                        "disabled": "false"
-                    }
-                ]),
-            );
+        let _http = client::fake().with("*10.88.0.1*/rest/ppp/active", json!([])).with(
+            "*10.88.0.1*/rest/ppp/secret",
+            json!([
+                {
+                    ".id": "*1",
+                    "name": "manual.user",
+                    "profile": "default",
+                    "remote-address": "172.2.1.40",
+                    "disabled": "false"
+                },
+                {
+                    ".id": "*2",
+                    "name": "bulk.user",
+                    "profile": "default",
+                    "remote-address": "172.2.1.41",
+                    "disabled": "false"
+                },
+                {
+                    ".id": "*3",
+                    "name": "conflict.user",
+                    "profile": "default",
+                    "remote-address": "172.2.1.40",
+                    "disabled": "false"
+                }
+            ]),
+        );
 
         app.post(format!("/admin/mikrotik/{}/sync-ips", router.id))
             .acting_as(&noc)
@@ -1100,26 +1060,19 @@ async fn customer_detail_can_edit_pppoe_username_password_and_rename_mikrotik_se
 
     // 3. Updating username + password + IP with sync_to_mikrotik renames old secret and updates MikroTik
     {
-        let http = client::fake().with(
-            "*10.77.0.1*/rest/*",
-            |req: &laravel::http::client::Request| {
-                let url = req.url();
-                if req.method() == laravel::http::Method::GET && url.contains("/ppp/profile") {
-                    return client::response().json(json!([{ ".id": "*P1", "name": "default" }]));
-                }
-                if req.method() == laravel::http::Method::GET
-                    && url.contains("/ppp/secret?name=pppoe.old")
-                {
-                    return client::response().json(json!([{ ".id": "*S1", "name": "pppoe.old" }]));
-                }
-                if req.method() == laravel::http::Method::GET
-                    && url.contains("/ppp/secret?name=pppoe.new")
-                {
-                    return client::response().json(json!([{ ".id": "*S1", "name": "pppoe.new" }]));
-                }
-                client::response().json(json!({ ".id": "*S1" }))
-            },
-        );
+        let http = client::fake().with("*10.77.0.1*/rest/*", |req: &laravel::http::client::Request| {
+            let url = req.url();
+            if req.method() == laravel::http::Method::GET && url.contains("/ppp/profile") {
+                return client::response().json(json!([{ ".id": "*P1", "name": "default" }]));
+            }
+            if req.method() == laravel::http::Method::GET && url.contains("/ppp/secret?name=pppoe.old") {
+                return client::response().json(json!([{ ".id": "*S1", "name": "pppoe.old" }]));
+            }
+            if req.method() == laravel::http::Method::GET && url.contains("/ppp/secret?name=pppoe.new") {
+                return client::response().json(json!([{ ".id": "*S1", "name": "pppoe.new" }]));
+            }
+            client::response().json(json!({ ".id": "*S1" }))
+        });
 
         app.patch(format!("/admin/subscriptions/{}/pppoe-credentials", sub_a.id))
             .acting_as(&noc)
@@ -1181,5 +1134,292 @@ async fn customer_detail_can_edit_pppoe_username_password_and_rename_mikrotik_se
     Ok(())
 }
 
+#[laravel::test]
+async fn dashboard_paginated_tables_support_server_side_sorting_and_filtering(app: Application) -> laravel::Result<()> {
+    use app::models::{PaymentWebhookLog, Ticket};
+    use laravel::numeric::Decimal;
+    use laravel::time::{Timestamp, civil::Date};
 
+    let admin = User::factory().super_admin().create().await?;
+    let portal_user = User::factory().create().await?;
 
+    let router_a = create!(MikrotikRouter::factory() {
+        name: "NAS-ALPHA",
+    })
+    .await?;
+    let router_b = create!(MikrotikRouter::factory() {
+        name: "NAS-BETA",
+    })
+    .await?;
+    let pkg_basic = create!(Package::factory() {
+        name: "Basic 10M",
+        price: Decimal::from(100_000),
+    })
+    .await?;
+    let pkg_pro = create!(Package::factory() {
+        name: "Pro 50M",
+        price: Decimal::from(350_000),
+    })
+    .await?;
+
+    let cust_z = create!(Customer::factory() {
+        full_name: "Zainal Abidin",
+        customer_code: "IQ-SORT-Z",
+        user_id: Some(portal_user.id),
+    })
+    .await?;
+    let cust_a = create!(Customer::factory() {
+        full_name: "Andi Pratama",
+        customer_code: "IQ-SORT-A",
+    })
+    .await?;
+
+    let sub_z = create!(Subscription::factory() {
+        customer_id: cust_z.id,
+        package_id: pkg_basic.id,
+        mikrotik_router_id: router_a.id,
+        service_username: "zainal.pppoe",
+        static_ip_address: Some("172.16.9.10".to_string()),
+        status: SubscriptionStatus::Active,
+        next_billing_date: Date::constant(2026, 12, 25),
+    })
+    .await?;
+    let sub_a = create!(Subscription::factory() {
+        customer_id: cust_a.id,
+        package_id: pkg_pro.id,
+        mikrotik_router_id: router_b.id,
+        service_username: "andi.pppoe",
+        static_ip_address: Some("172.16.9.22".to_string()),
+        status: SubscriptionStatus::Isolated,
+        next_billing_date: Date::constant(2026, 12, 10),
+    })
+    .await?;
+
+    // 1. Admin Customers: sort by name asc/desc, status filter, package filter, PPPoE IP search
+    app.get("/admin/customers?sort=name&dir=asc")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Customers/Index")
+        .equals("customers.0.full_name", "Andi Pratama")
+        .equals("customers.1.full_name", "Zainal Abidin")
+        .equals("sort", "name")
+        .equals("dir", "asc");
+
+    app.get("/admin/customers?sort=name&dir=desc")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Customers/Index")
+        .equals("customers.0.full_name", "Zainal Abidin");
+
+    app.get(format!(
+        "/admin/customers?status=isolated&package_id={}&search=172.16.9.22",
+        pkg_pro.id
+    ))
+    .acting_as(&admin)
+    .await
+    .assert_ok()
+    .assert_inertia()
+    .component("Admin/Customers/Index")
+    .equals("pagination.total", 1)
+    .equals("customers.0.customer_code", "IQ-SORT-A");
+
+    // 2. Admin Subscriptions: sort by next_billing_date & filter by router_id
+    app.get("/admin/subscriptions?sort=next_billing_date&dir=asc")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Subscriptions/Index")
+        .equals("subscriptions.0.service_username", "andi.pppoe")
+        .equals("subscriptions.1.service_username", "zainal.pppoe");
+
+    app.get(format!("/admin/subscriptions?router_id={}", router_a.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Subscriptions/Index")
+        .equals("pagination.total", 1)
+        .equals("subscriptions.0.service_username", "zainal.pppoe");
+
+    // 3. Invoices & Finance: sort by total_amount + filter by gateway/search
+    let inv_small = create!(Invoice::factory() {
+        customer_id: cust_z.id,
+        subscription_id: sub_z.id,
+        invoice_number: "INV-SORT-001",
+        billing_period_start: Date::constant(2026, 11, 1),
+        billing_period_end: Date::constant(2026, 11, 30),
+        total_amount: Decimal::from(100_000),
+        status: InvoiceStatus::Paid,
+        due_date: Date::constant(2026, 12, 15),
+    })
+    .await?;
+    let inv_big = create!(Invoice::factory() {
+        customer_id: cust_z.id,
+        subscription_id: sub_z.id,
+        invoice_number: "INV-SORT-002",
+        billing_period_start: Date::constant(2026, 12, 1),
+        billing_period_end: Date::constant(2026, 12, 31),
+        total_amount: Decimal::from(450_000),
+        status: InvoiceStatus::Unpaid,
+        due_date: Date::constant(2026, 12, 20),
+    })
+    .await?;
+    let inv_other = create!(Invoice::factory() {
+        customer_id: cust_a.id,
+        subscription_id: sub_a.id,
+        invoice_number: "INV-SORT-003",
+        total_amount: Decimal::from(350_000),
+        status: InvoiceStatus::Paid,
+        due_date: Date::constant(2026, 12, 10),
+    })
+    .await?;
+
+    app.get("/admin/invoices?sort=total_amount&dir=desc")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Invoices/Index")
+        .equals("invoices.0.invoice_number", "INV-SORT-002")
+        .equals("invoices.2.invoice_number", "INV-SORT-001");
+
+    create!(Payment {
+        invoice_id: inv_small.id,
+        attempt_number: 1,
+        payment_code: "PAY-CASH-1".to_string(),
+        gateway: "manual_cash".to_string(),
+        amount: Decimal::from(100_000),
+        gateway_fee: Decimal::from(0),
+        net_amount: Decimal::from(100_000),
+        status: PaymentStatus::Paid,
+        paid_at: Some(Timestamp::now()),
+    })
+    .await?;
+    create!(Payment {
+        invoice_id: inv_other.id,
+        attempt_number: 1,
+        payment_code: "PAY-QRIS-2".to_string(),
+        gateway: "sumopod_qris".to_string(),
+        amount: Decimal::from(350_000),
+        gateway_fee: Decimal::from(2_500),
+        net_amount: Decimal::from(347_500),
+        status: PaymentStatus::Paid,
+        paid_at: Some(Timestamp::now()),
+    })
+    .await?;
+
+    app.get("/admin/finance?sort=amount&dir=desc")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Finance/Index")
+        .equals("payments.0.payment_code", "PAY-QRIS-2")
+        .equals("payments.1.payment_code", "PAY-CASH-1");
+
+    app.get("/admin/finance?gateway=manual_cash&search=Zainal")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Finance/Index")
+        .equals("pagination.total", 1)
+        .equals("payments.0.payment_code", "PAY-CASH-1");
+
+    // 4. Tickets (Admin & Portal): priority ranking sort + search + category filter
+    create!(Ticket {
+        ticket_number: "TKT-SORT-1".to_string(),
+        customer_id: cust_z.id,
+        subscription_id: Some(sub_z.id),
+        category: "gangguan".to_string(),
+        priority: "low".to_string(),
+        subject: "Slow browsing".to_string(),
+        description: "Minor slowdown".to_string(),
+        status: "open".to_string(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
+    })
+    .await?;
+    create!(Ticket {
+        ticket_number: "TKT-SORT-2".to_string(),
+        customer_id: cust_z.id,
+        subscription_id: Some(sub_z.id),
+        category: "tagihan".to_string(),
+        priority: "urgent".to_string(),
+        subject: "Invoice question".to_string(),
+        description: "Need clarification".to_string(),
+        status: "open".to_string(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
+    })
+    .await?;
+
+    app.get("/admin/tickets?sort=priority&dir=desc&search=TKT-SORT")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Tickets/Index")
+        .equals("tickets.0.ticket_number", "TKT-SORT-2")
+        .equals("tickets.1.ticket_number", "TKT-SORT-1");
+
+    app.get("/portal/tickets?category=tagihan&status=open&search=Invoice&sort=ticket_number&dir=asc")
+        .acting_as(&portal_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Portal/Tickets/Index")
+        .equals("pagination.total", 1)
+        .equals("tickets.0.ticket_number", "TKT-SORT-2");
+
+    // 5. Portal Invoices: sort by total_amount
+    app.get("/portal/invoices?sort=total_amount&dir=desc")
+        .acting_as(&portal_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Portal/Invoices/Index")
+        .equals("invoices.0.invoice_number", inv_big.invoice_number)
+        .equals("invoices.1.invoice_number", inv_small.invoice_number);
+
+    // 6. Admin Webhooks: sort by http_status & search
+    create!(PaymentWebhookLog {
+        event_type: "payment.paid".to_string(),
+        payment_code: Some("PAY-WH-200".to_string()),
+        verification_method: "svix".to_string(),
+        signature_valid: true,
+        http_status_returned: 200,
+        processing_status: "processed".to_string(),
+        payload_json: json!({}),
+        created_at: Some(Timestamp::now()),
+    })
+    .await?;
+    create!(PaymentWebhookLog {
+        event_type: "payment.failed".to_string(),
+        payment_code: Some("PAY-WH-401".to_string()),
+        verification_method: "svix".to_string(),
+        signature_valid: false,
+        http_status_returned: 401,
+        processing_status: "rejected_invalid_auth".to_string(),
+        error_message: Some("Invalid signature".to_string()),
+        payload_json: json!({}),
+        created_at: Some(Timestamp::now()),
+    })
+    .await?;
+
+    app.get("/admin/webhooks?sort=http_status&dir=desc&search=PAY-WH")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Admin/Webhooks/Index")
+        .equals("logs.0.payment_code", "PAY-WH-401")
+        .equals("logs.1.payment_code", "PAY-WH-200");
+
+    Ok(())
+}

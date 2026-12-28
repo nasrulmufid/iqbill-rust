@@ -1,7 +1,8 @@
 import { router, useForm } from '@inertiajs/react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import StatusBadge from '../../../components/StatusBadge';
 import AppLayout, { notifyCopy } from '../../../layouts/AppLayout';
 
@@ -57,11 +58,66 @@ function generateStrongKey(): string {
     return Array.from(arr, (b) => chars[b % chars.length]).join('');
 }
 
+const SYS_BACKUP_SORT_ACCESSORS = {
+    filename: (b: BackupRow) => b.filename,
+    scope: (b: BackupRow) => `${b.scope} ${b.trigger_source}`,
+    contents: (b: BackupRow) => b.records_count,
+    checksum: (b: BackupRow) => b.checksum_sha256,
+};
+
+const SYS_AUDIT_SORT_ACCESSORS = {
+    action: (a: AuditRow) => a.action,
+    details: (a: AuditRow) => (a.new_values ? JSON.stringify(a.new_values) : ''),
+    created_at: (a: AuditRow) => a.created_at,
+};
+
 export default function SystemBackupsIndex({ backups, storage_stats, backup_audits = [], schedule }: Props) {
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [showUploadModal, setShowUploadModal] = useState(false);
     const [restoreTarget, setRestoreTarget] = useState<BackupRow | null>(null);
     const [restorePassphrase, setRestorePassphrase] = useState('');
+    const [backupSearch, setBackupSearch] = useState('');
+    const [scopeFilter, setScopeFilter] = useState('');
+    const [auditSearch, setAuditSearch] = useState('');
+
+    const filteredBackups = useMemo(() => {
+        const q = backupSearch.trim().toLowerCase();
+        return backups.filter((b) => {
+            if (scopeFilter && b.scope !== scopeFilter) return false;
+            if (!q) return true;
+            return (
+                b.filename.toLowerCase().includes(q) ||
+                b.scope.toLowerCase().includes(q) ||
+                b.trigger_source.toLowerCase().includes(q) ||
+                b.checksum_sha256.toLowerCase().includes(q) ||
+                (b.notes ?? '').toLowerCase().includes(q)
+            );
+        });
+    }, [backups, backupSearch, scopeFilter]);
+
+    const {
+        sortedItems: sortedBackups,
+        sortKey: backupSortKey,
+        sortDir: backupSortDir,
+        toggleSort: toggleBackupSort,
+    } = useClientSort(filteredBackups, SYS_BACKUP_SORT_ACCESSORS);
+
+    const filteredAudits = useMemo(() => {
+        const q = auditSearch.trim().toLowerCase();
+        if (!q) return backup_audits;
+        return backup_audits.filter(
+            (a) =>
+                a.action.toLowerCase().includes(q) ||
+                (a.new_values ? JSON.stringify(a.new_values).toLowerCase().includes(q) : false),
+        );
+    }, [backup_audits, auditSearch]);
+
+    const {
+        sortedItems: sortedAudits,
+        sortKey: auditSortKey,
+        sortDir: auditSortDir,
+        toggleSort: toggleAuditSort,
+    } = useClientSort(filteredAudits, SYS_AUDIT_SORT_ACCESSORS);
 
     const createForm = useForm({
         scope: 'full',
@@ -401,18 +457,58 @@ export default function SystemBackupsIndex({ backups, storage_stats, backup_audi
             </form>
 
             {/* Stored Backups Table */}
-            {backups.length === 0 ? (
-                <EmptyState
-                    title="No Encrypted System Backups Yet"
-                    description="Create a manual encrypted archive or enable automated scheduled backups above."
-                    action={
+            {backups.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                    <input
+                        type="search"
+                        value={backupSearch}
+                        onChange={(e) => setBackupSearch(e.target.value)}
+                        placeholder="Filter archive filename, notes, or SHA-256..."
+                        className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
+                    />
+                    <select
+                        value={scopeFilter}
+                        onChange={(e) => setScopeFilter(e.target.value)}
+                        className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
+                    >
+                        <option value="">All Scopes</option>
+                        <option value="full">Full</option>
+                        <option value="database">Database</option>
+                        <option value="config">Config</option>
+                    </select>
+                    {(backupSearch || scopeFilter) && (
                         <button
                             type="button"
-                            onClick={() => setShowCreateModal(true)}
-                            className="rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                            onClick={() => {
+                                setBackupSearch('');
+                                setScopeFilter('');
+                            }}
+                            className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
                         >
-                            + Create Encrypted Backup
+                            Reset
                         </button>
+                    )}
+                </div>
+            )}
+
+            {sortedBackups.length === 0 ? (
+                <EmptyState
+                    title={backups.length === 0 ? 'No Encrypted System Backups Yet' : 'No Matching Backups'}
+                    description={
+                        backups.length === 0
+                            ? 'Create a manual encrypted archive or enable automated scheduled backups above.'
+                            : 'Adjust your search keyword or scope filter.'
+                    }
+                    action={
+                        backups.length === 0 ? (
+                            <button
+                                type="button"
+                                onClick={() => setShowCreateModal(true)}
+                                className="rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                            >
+                                + Create Encrypted Backup
+                            </button>
+                        ) : undefined
                     }
                 />
             ) : (
@@ -420,15 +516,43 @@ export default function SystemBackupsIndex({ backups, storage_stats, backup_audi
                     <table className="min-w-full divide-y divide-slate-100 text-xs">
                         <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
                             <tr>
-                                <th className="px-4 py-3">Archive</th>
-                                <th className="px-4 py-3">Scope / Source</th>
-                                <th className="px-4 py-3">Contents</th>
-                                <th className="px-4 py-3">SHA-256</th>
+                                <SortableTh
+                                    label="Archive"
+                                    sortKey="filename"
+                                    activeKey={backupSortKey}
+                                    direction={backupSortDir}
+                                    onSort={toggleBackupSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Scope / Source"
+                                    sortKey="scope"
+                                    activeKey={backupSortKey}
+                                    direction={backupSortDir}
+                                    onSort={toggleBackupSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="Contents"
+                                    sortKey="contents"
+                                    activeKey={backupSortKey}
+                                    direction={backupSortDir}
+                                    onSort={toggleBackupSort}
+                                    className="px-4 py-3"
+                                />
+                                <SortableTh
+                                    label="SHA-256"
+                                    sortKey="checksum"
+                                    activeKey={backupSortKey}
+                                    direction={backupSortDir}
+                                    onSort={toggleBackupSort}
+                                    className="px-4 py-3"
+                                />
                                 <th className="px-4 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                            {backups.map((b) => (
+                            {sortedBackups.map((b) => (
                                 <tr key={b.id} className="hover:bg-slate-50/70">
                                     <td className="px-4 py-3">
                                         <p className="font-mono font-semibold text-slate-900">{b.filename}</p>
@@ -494,20 +618,48 @@ export default function SystemBackupsIndex({ backups, storage_stats, backup_audi
             {/* Backup & Restore Audit Log Table */}
             {backup_audits.length > 0 && (
                 <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-x-auto">
-                    <div className="border-b border-slate-100 px-5 py-3.5">
+                    <div className="border-b border-slate-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                         <h2 className="text-sm font-bold text-slate-900">Backup &amp; Restore Audit Log</h2>
+                        <input
+                            type="search"
+                            value={auditSearch}
+                            onChange={(e) => setAuditSearch(e.target.value)}
+                            placeholder="Filter event or details..."
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-1 text-xs text-slate-900"
+                        />
                     </div>
                     <table className="min-w-full divide-y divide-slate-100 text-xs">
                         <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase text-slate-500">
                             <tr>
-                                <th className="px-4 py-2.5">Event</th>
-                                <th className="px-4 py-2.5">Details</th>
-                                <th className="px-4 py-2.5">Timestamp</th>
+                                <SortableTh
+                                    label="Event"
+                                    sortKey="action"
+                                    activeKey={auditSortKey}
+                                    direction={auditSortDir}
+                                    onSort={toggleAuditSort}
+                                    className="px-4 py-2.5"
+                                />
+                                <SortableTh
+                                    label="Details"
+                                    sortKey="details"
+                                    activeKey={auditSortKey}
+                                    direction={auditSortDir}
+                                    onSort={toggleAuditSort}
+                                    className="px-4 py-2.5"
+                                />
+                                <SortableTh
+                                    label="Timestamp"
+                                    sortKey="created_at"
+                                    activeKey={auditSortKey}
+                                    direction={auditSortDir}
+                                    onSort={toggleAuditSort}
+                                    className="px-4 py-2.5"
+                                />
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                            {backup_audits.map((a) => (
-                                <tr key={a.id}>
+                            {sortedAudits.map((a) => (
+                                <tr key={a.id} className="hover:bg-slate-50/70">
                                     <td className="px-4 py-2.5 font-mono font-semibold text-indigo-700">{a.action}</td>
                                     <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 max-w-md truncate">
                                         {a.new_values ? JSON.stringify(a.new_values) : '-'}
@@ -515,6 +667,13 @@ export default function SystemBackupsIndex({ backups, storage_stats, backup_audi
                                     <td className="px-4 py-2.5 font-mono text-slate-500">{a.created_at ?? '-'}</td>
                                 </tr>
                             ))}
+                            {sortedAudits.length === 0 && (
+                                <tr>
+                                    <td colSpan={3} className="px-4 py-5 text-center text-slate-500">
+                                        No audit log entries match your filter.
+                                    </td>
+                                </tr>
+                            )}
                         </tbody>
                     </table>
                 </div>

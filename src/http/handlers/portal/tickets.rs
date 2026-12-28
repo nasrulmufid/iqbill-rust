@@ -12,6 +12,11 @@ use crate::models::{Customer, Package, Subscription, Ticket, TicketPolicy, Ticke
 
 #[laravel::query]
 pub struct PortalTicketFilters {
+    pub search: Option<String>,
+    pub status: Option<String>,
+    pub category: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
     #[default = 1]
     #[validate(min_value(1))]
     pub page: u32,
@@ -54,21 +59,19 @@ pub async fn index(
     Authenticated(user): Authenticated<User>,
     Query(filters): Query<PortalTicketFilters>,
 ) -> laravel::Result<Page> {
-    let customer = Customer::query()
-        .filter(Customer::user_id.eq(user.id))
-        .first()
-        .await?;
+    let search = filters.search.unwrap_or_default().trim().to_string();
+    let status_filter = filters.status.unwrap_or_default().trim().to_string();
+    let category_filter = filters.category.unwrap_or_default().trim().to_string();
+    let (sort_key, sort_dir) = crate::http::handlers::parse_sort(
+        filters.sort.as_deref(),
+        filters.dir.as_deref(),
+        &["ticket_number", "category", "status", "created_at"],
+    );
 
-    let packages: HashMap<i64, Package> = Package::all()
-        .await?
-        .into_iter()
-        .map(|p| (p.id, p))
-        .collect();
-    let users: HashMap<i64, User> = User::all()
-        .await?
-        .into_iter()
-        .map(|u| (u.id, u))
-        .collect();
+    let customer = Customer::query().filter(Customer::user_id.eq(user.id)).first().await?;
+
+    let packages: HashMap<i64, Package> = Package::all().await?.into_iter().map(|p| (p.id, p)).collect();
+    let users: HashMap<i64, User> = User::all().await?.into_iter().map(|u| (u.id, u)).collect();
 
     let (rows, total, page, last_page, sub_options) = if let Some(ref cust) = customer {
         let subs = Subscription::query()
@@ -77,11 +80,40 @@ pub async fn index(
             .await?;
         let sub_map: HashMap<i64, &Subscription> = subs.iter().map(|s| (s.id, s)).collect();
 
-        let tickets = Ticket::query()
+        let mut tickets = Ticket::query()
             .filter(Ticket::customer_id.eq(cust.id))
             .order_by(Ticket::id.desc())
             .get()
             .await?;
+
+        if !status_filter.is_empty() {
+            tickets.retain(|t| t.status == status_filter);
+        }
+        if !category_filter.is_empty() {
+            tickets.retain(|t| t.category == category_filter);
+        }
+        if !search.is_empty() {
+            let q = search.to_lowercase();
+            tickets.retain(|t| {
+                t.ticket_number.to_lowercase().contains(&q)
+                    || t.subject.to_lowercase().contains(&q)
+                    || t.category.to_lowercase().contains(&q)
+            });
+        }
+
+        if !sort_key.is_empty() {
+            use crate::http::handlers::{apply_sort_dir, cmp_str_ci};
+            tickets.sort_by(|a, b| {
+                let ord = match sort_key.as_str() {
+                    "ticket_number" => cmp_str_ci(&a.ticket_number, &b.ticket_number),
+                    "category" => cmp_str_ci(&a.category, &b.category),
+                    "status" => cmp_str_ci(&a.status, &b.status),
+                    "created_at" => a.created_at.cmp(&b.created_at),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                apply_sort_dir(ord, &sort_dir).then_with(|| b.id.cmp(&a.id))
+            });
+        }
 
         let total = tickets.len();
         let per_page: usize = 15;
@@ -149,6 +181,11 @@ pub async fn index(
                 "current_page": page,
                 "last_page": last_page,
             }),
+            search => search,
+            status => status_filter,
+            category => category_filter,
+            sort => sort_key,
+            dir => sort_dir,
         },
     ))
 }
@@ -157,11 +194,7 @@ pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<StorePortalTicketForm>,
 ) -> laravel::Result<Redirect> {
-    let Some(customer) = Customer::query()
-        .filter(Customer::user_id.eq(user.id))
-        .first()
-        .await?
-    else {
+    let Some(customer) = Customer::query().filter(Customer::user_id.eq(user.id)).first().await? else {
         inertia::flash("error", "Your account is not linked to a customer profile.")?;
         return Ok(redirect!(index));
     };
@@ -201,9 +234,7 @@ pub async fn store(
 
     inertia::flash(
         "toast",
-        format!(
-            "Ticket {final_number} created successfully. Our support team will follow up shortly."
-        ),
+        format!("Ticket {final_number} created successfully. Our support team will follow up shortly."),
     )?;
     Ok(redirect!(show, &ticket))
 }
@@ -217,10 +248,7 @@ struct PublicReplyRow {
     created_at: Option<String>,
 }
 
-pub async fn show(
-    Authenticated(user): Authenticated<User>,
-    ticket: Ticket,
-) -> laravel::Result<Page> {
+pub async fn show(Authenticated(user): Authenticated<User>, ticket: Ticket) -> laravel::Result<Page> {
     user.authorize(TicketPolicy::view, &ticket).await?;
 
     let subscription = match ticket.subscription_id {
@@ -236,11 +264,7 @@ pub async fn show(
         None => None,
     };
 
-    let users: HashMap<i64, User> = User::all()
-        .await?
-        .into_iter()
-        .map(|u| (u.id, u))
-        .collect();
+    let users: HashMap<i64, User> = User::all().await?.into_iter().map(|u| (u.id, u)).collect();
 
     // Hide internal staff notes from customers
     let replies: Vec<PublicReplyRow> = TicketReply::query()
@@ -253,9 +277,7 @@ pub async fn show(
             let author = users.get(&r.user_id);
             PublicReplyRow {
                 id: r.id,
-                user_name: author
-                    .map(|u| u.name.clone())
-                    .unwrap_or_else(|| "Support".to_string()),
+                user_name: author.map(|u| u.name.clone()).unwrap_or_else(|| "Support".to_string()),
                 is_staff: author.is_some_and(|u| u.role.is_staff()),
                 message: r.message,
                 created_at: r.created_at.map(|t| t.to_string()),

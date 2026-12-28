@@ -1,7 +1,8 @@
 import { router, useForm } from '@inertiajs/react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useMemo, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Modal from '../../../components/Modal';
+import { SortableTh, useClientSort } from '../../../components/SortableTable';
 import AppLayout from '../../../layouts/AppLayout';
 
 type BackupRow = {
@@ -34,8 +35,38 @@ function formatBytes(bytes: number): string {
     return `${bytes} B`;
 }
 
+const BACKUP_SORT_ACCESSORS = {
+    filename: (b: BackupRow) => b.filename,
+    size: (b: BackupRow) => b.file_size_bytes,
+    created_at: (b: BackupRow) => b.created_at,
+};
+
 export default function MikrotikBackups({ backups, routers }: Props) {
     const [showModal, setShowModal] = useState(false);
+    const [search, setSearch] = useState('');
+    const [routerFilter, setRouterFilter] = useState('');
+
+    const routerNames = useMemo(() => Array.from(new Set(backups.map((b) => b.router_name))).sort(), [backups]);
+
+    const filteredBackups = useMemo(() => {
+        const q = search.trim().toLowerCase();
+        return backups.filter((b) => {
+            if (routerFilter && b.router_name !== routerFilter) return false;
+            if (!q) return true;
+            return (
+                b.filename.toLowerCase().includes(q) ||
+                b.router_name.toLowerCase().includes(q) ||
+                (b.notes ?? '').toLowerCase().includes(q)
+            );
+        });
+    }, [backups, search, routerFilter]);
+
+    const {
+        sortedItems: sortedBackups,
+        sortKey,
+        sortDir,
+        toggleSort,
+    } = useClientSort(filteredBackups, BACKUP_SORT_ACCESSORS);
 
     const form = useForm({
         mikrotik_router_id: routers[0]?.id ?? 0,
@@ -129,12 +160,54 @@ export default function MikrotikBackups({ backups, routers }: Props) {
                 </form>
             </Modal>
 
-            {backups.length === 0 ? (
+            {backups.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                    <input
+                        type="search"
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder="Filter filename, router, or notes..."
+                        className="flex-1 min-w-[200px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
+                    />
+                    {routerNames.length > 0 && (
+                        <select
+                            value={routerFilter}
+                            onChange={(e) => setRouterFilter(e.target.value)}
+                            className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
+                        >
+                            <option value="">All Routers</option>
+                            {routerNames.map((name) => (
+                                <option key={name} value={name}>
+                                    {name}
+                                </option>
+                            ))}
+                        </select>
+                    )}
+                    {(search || routerFilter) && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setSearch('');
+                                setRouterFilter('');
+                            }}
+                            className="rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-600 cursor-pointer"
+                        >
+                            Reset
+                        </button>
+                    )}
+                </div>
+            )}
+
+            {sortedBackups.length === 0 ? (
                 <EmptyState
-                    title="No backup files yet"
-                    description="Click the button below to take your first .rsc configuration snapshot from a MikroTik router."
+                    title={backups.length === 0 ? 'No backup files yet' : 'No matching backup files'}
+                    description={
+                        backups.length === 0
+                            ? 'Click the button below to take your first .rsc configuration snapshot from a MikroTik router.'
+                            : 'Adjust your search keyword or router filter.'
+                    }
                     action={
-                        routers.length > 0 ? (
+                        backups.length === 0 && routers.length > 0 ? (
                             <button
                                 type="button"
                                 onClick={() => setShowModal(true)}
@@ -150,14 +223,35 @@ export default function MikrotikBackups({ backups, routers }: Props) {
                     <table className="min-w-full divide-y divide-slate-100 text-sm">
                         <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
                             <tr>
-                                <th className="px-5 py-3">Router &amp; File</th>
-                                <th className="px-5 py-3">Size</th>
-                                <th className="px-5 py-3">Date</th>
+                                <SortableTh
+                                    label="Router & File"
+                                    sortKey="filename"
+                                    activeKey={sortKey}
+                                    direction={sortDir}
+                                    onSort={toggleSort}
+                                    className="px-5 py-3"
+                                />
+                                <SortableTh
+                                    label="Size"
+                                    sortKey="size"
+                                    activeKey={sortKey}
+                                    direction={sortDir}
+                                    onSort={toggleSort}
+                                    className="px-5 py-3"
+                                />
+                                <SortableTh
+                                    label="Date"
+                                    sortKey="created_at"
+                                    activeKey={sortKey}
+                                    direction={sortDir}
+                                    onSort={toggleSort}
+                                    className="px-5 py-3"
+                                />
                                 <th className="px-5 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                            {backups.map((b) => (
+                            {sortedBackups.map((b) => (
                                 <tr key={b.id} className="hover:bg-slate-50/70">
                                     <td className="px-5 py-3">
                                         <p className="font-mono text-xs font-semibold text-slate-900">{b.filename}</p>

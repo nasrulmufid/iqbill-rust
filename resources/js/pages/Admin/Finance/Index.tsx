@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { type FormEvent, useState } from 'react';
 import EmptyState from '../../../components/EmptyState';
 import Pagination, { type PaginationMeta } from '../../../components/Pagination';
+import { SortableTh, nextSortDirection } from '../../../components/SortableTable';
 import AppLayout from '../../../layouts/AppLayout';
 
 type GatewaySummary = {
@@ -38,6 +39,10 @@ type Props = {
     pagination: PaginationMeta;
     from: string;
     to: string;
+    gateway: string;
+    search: string;
+    sort: string;
+    dir: string;
 };
 
 function formatRupiah(v: string | number): string {
@@ -63,25 +68,67 @@ export default function FinanceIndex({
     pagination,
     from: initialFrom,
     to: initialTo,
+    gateway: initialGateway,
+    search: initialSearch,
+    sort: activeSort,
+    dir: activeDir,
 }: Props) {
     const [from, setFrom] = useState(initialFrom);
     const [to, setTo] = useState(initialTo);
+    const [gateway, setGateway] = useState(initialGateway);
+    const [search, setSearch] = useState(initialSearch);
+
+    const visit = (next: {
+        from?: string;
+        to?: string;
+        gateway?: string;
+        search?: string;
+        sort?: string;
+        dir?: string;
+    }) => {
+        const params: Record<string, string> = {};
+        if (next.from) params.from = next.from;
+        if (next.to) params.to = next.to;
+        if (next.gateway) params.gateway = next.gateway;
+        if (next.search) params.search = next.search;
+        if (next.sort) {
+            params.sort = next.sort;
+            params.dir = next.dir || 'asc';
+        }
+        router.get('/admin/finance', params, { preserveState: true, replace: true });
+    };
 
     const handleFilter = (e: FormEvent) => {
         e.preventDefault();
-        router.get('/admin/finance', { from, to }, { preserveState: true, replace: true });
+        visit({ from, to, gateway, search, sort: activeSort, dir: activeDir });
     };
 
     const resetFilter = () => {
         setFrom('');
         setTo('');
+        setGateway('');
+        setSearch('');
         router.get('/admin/finance', {}, { preserveState: true, replace: true });
+    };
+
+    const handleSort = (key: string) => {
+        const nextDir = nextSortDirection(activeSort, activeDir, key);
+        visit({
+            from: initialFrom,
+            to: initialTo,
+            gateway: initialGateway,
+            search: initialSearch,
+            sort: key,
+            dir: nextDir,
+        });
     };
 
     const exportHref = `/admin/finance/export?${new URLSearchParams({
         ...(from ? { from } : {}),
         ...(to ? { to } : {}),
     }).toString()}`;
+
+    const hasActiveFilter = Boolean(initialFrom || initialTo || initialGateway || initialSearch);
 
     return (
         <AppLayout
@@ -102,6 +149,28 @@ export default function FinanceIndex({
                     onSubmit={handleFilter}
                     className="bg-white rounded-2xl border border-slate-200/80 p-4 flex flex-wrap items-end gap-3 shadow-sm"
                 >
+                    <div className="flex-1 min-w-[200px]">
+                        <label className="block text-xs text-slate-500">Search</label>
+                        <input
+                            type="search"
+                            value={search}
+                            onChange={(e) => setSearch(e.target.value)}
+                            placeholder="Payment code, invoice #, or customer..."
+                            className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-xs text-slate-500">Channel</label>
+                        <select
+                            value={gateway}
+                            onChange={(e) => setGateway(e.target.value)}
+                            className="mt-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800"
+                        >
+                            <option value="">All Channels</option>
+                            <option value="sumopod_qris">Sumopod QRIS</option>
+                            <option value="manual_cash">Manual Cash (Counter)</option>
+                        </select>
+                    </div>
                     <div>
                         <label className="block text-xs text-slate-500">From Date</label>
                         <input
@@ -126,7 +195,7 @@ export default function FinanceIndex({
                     >
                         Apply Filter
                     </button>
-                    {(initialFrom || initialTo) && (
+                    {hasActiveFilter && (
                         <button
                             type="button"
                             onClick={resetFilter}
@@ -184,7 +253,7 @@ export default function FinanceIndex({
                 {payments.length === 0 ? (
                     <EmptyState
                         title="No paid transactions found"
-                        description="Adjust the date range or wait for incoming QRIS / manual cash payments."
+                        description="Adjust the date range, channel, or keyword filter to view paid transactions."
                     />
                 ) : (
                     <div className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden">
@@ -192,13 +261,62 @@ export default function FinanceIndex({
                             <table className="min-w-full divide-y divide-slate-100 text-sm">
                                 <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
                                     <tr>
-                                        <th className="px-6 py-3">Paid Date</th>
-                                        <th className="px-6 py-3">Payment Code</th>
-                                        <th className="px-6 py-3">Customer</th>
-                                        <th className="px-6 py-3">Channel</th>
-                                        <th className="px-6 py-3">Gross</th>
-                                        <th className="px-6 py-3">Fee</th>
-                                        <th className="px-6 py-3">Net</th>
+                                        <SortableTh
+                                            label="Paid Date"
+                                            sortKey="paid_at"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Payment Code"
+                                            sortKey="payment_code"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Customer"
+                                            sortKey="customer_name"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Channel"
+                                            sortKey="gateway"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Gross"
+                                            sortKey="amount"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Fee"
+                                            sortKey="gateway_fee"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
+                                        <SortableTh
+                                            label="Net"
+                                            sortKey="net_amount"
+                                            activeKey={activeSort}
+                                            direction={activeDir}
+                                            onSort={handleSort}
+                                            className="px-6 py-3"
+                                        />
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
@@ -237,7 +355,18 @@ export default function FinanceIndex({
                             </table>
                         </div>
                         <div className="px-5 py-3 border-t border-slate-100">
-                            <Pagination meta={pagination} baseUrl="/admin/finance" params={{ from, to }} />
+                            <Pagination
+                                meta={pagination}
+                                baseUrl="/admin/finance"
+                                params={{
+                                    from: initialFrom,
+                                    to: initialTo,
+                                    gateway: initialGateway,
+                                    search: initialSearch,
+                                    sort: activeSort,
+                                    dir: activeDir,
+                                }}
+                            />
                         </div>
                     </div>
                 )}
