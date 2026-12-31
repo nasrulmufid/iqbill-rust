@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/formatters.dart';
@@ -21,6 +22,8 @@ class StaffShell extends StatefulWidget {
 
 class _StaffShellState extends State<StaffShell> {
   int _tabIndex = 0;
+  final List<int> _tabHistory = [0];
+  DateTime? _lastBackPressAt;
 
   final _dashboardKey = GlobalKey<DashboardScreenState>();
   final _customersKey = GlobalKey<CustomersScreenState>();
@@ -31,12 +34,53 @@ class _StaffShellState extends State<StaffShell> {
   List<SelectOption> _routers = const [];
 
   void _navigateTab(int index, {String? filter}) {
-    setState(() => _tabIndex = index);
+    if (index != _tabIndex) {
+      if (_tabHistory.isEmpty || _tabHistory.last != index) {
+        _tabHistory.add(index);
+        if (_tabHistory.length > 20) {
+          _tabHistory.removeAt(0);
+        }
+      }
+      setState(() => _tabIndex = index);
+    }
     if (index == 1 && filter != null) {
       _customersKey.currentState?.applyFilter(filter);
     } else if (index == 3 && filter != null) {
       _opsKey.currentState?.openSection(filter);
     }
+  }
+
+  void _handleBackPressed() {
+    if (_tabHistory.length > 1) {
+      _tabHistory.removeLast();
+      setState(() => _tabIndex = _tabHistory.last);
+      return;
+    }
+
+    if (_tabIndex != 0) {
+      _tabHistory
+        ..clear()
+        ..add(0);
+      setState(() => _tabIndex = 0);
+      return;
+    }
+
+    final now = DateTime.now();
+    if (_lastBackPressAt == null ||
+        now.difference(_lastBackPressAt!) > const Duration(seconds: 2)) {
+      _lastBackPressAt = now;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 2),
+            content: Text('Tekan kembali sekali lagi untuk keluar'),
+          ),
+        );
+      return;
+    }
+
+    SystemNavigator.pop();
   }
 
   Future<void> _openReceiveCashSheet(
@@ -152,7 +196,7 @@ class _StaffShellState extends State<StaffShell> {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(resultMsg)));
       _dashboardKey.currentState?.reload();
       _customersKey.currentState?.reload();
-      setState(() => _tabIndex = 1);
+      _navigateTab(1);
     }
   }
 
@@ -292,141 +336,47 @@ class _StaffShellState extends State<StaffShell> {
     final showOnboardFab =
         user.canManageNoc && (_tabIndex == 0 || _tabIndex == 1);
 
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 16,
-        title: Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                color: scheme.primary,
-                borderRadius: BorderRadius.circular(13),
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                'IQ',
-                style: TextStyle(
-                  color: scheme.onPrimary,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 13,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handleBackPressed();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          titleSpacing: 16,
+          title: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image.asset(
+                  'assets/images/iqbill-logo.png',
+                  width: 38,
+                  height: 38,
+                  fit: BoxFit.cover,
                 ),
               ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    currentHeader.$1,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  Text(
-                    currentHeader.$2,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          IconButton.filledTonal(
-            onPressed: _openQuickSearch,
-            icon: const Icon(Icons.search_rounded),
-            tooltip: 'Quick Search',
-          ),
-          const SizedBox(width: 4),
-          IconButton.filledTonal(
-            onPressed: widget.controller.toggleThemeMode,
-            icon: Icon(
-              widget.controller.themeMode == ThemeMode.dark
-                  ? Icons.light_mode_rounded
-                  : Icons.dark_mode_rounded,
-            ),
-            tooltip: 'Tema Light/Dark',
-          ),
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert_rounded),
-            onSelected: (action) async {
-              if (action == 'toggle_biometric') {
-                final next = !widget.controller.biometricEnabled;
-                final msg = await widget.controller.setBiometricEnabled(next);
-                if (!context.mounted) return;
-                ScaffoldMessenger.of(context)
-                    .showSnackBar(SnackBar(content: Text(msg)));
-              } else if (action == 'lock') {
-                widget.controller.lockWithBiometric();
-              } else if (action == 'logout') {
-                await widget.controller.logout();
-              }
-            },
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                enabled: false,
-                child: Text(
-                  '${user.name} (${user.roleLabel})',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
-              const PopupMenuDivider(),
-              if (widget.controller.canUseBiometrics)
-                PopupMenuItem(
-                  value: 'toggle_biometric',
-                  child: Row(
-                    children: [
-                      const Icon(Icons.fingerprint_rounded, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          widget.controller.biometricEnabled
-                              ? 'Nonaktifkan Biometrik'
-                              : 'Aktifkan Login Biometrik',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              if (widget.controller.biometricEnabled &&
-                  widget.controller.canUseBiometrics)
-                const PopupMenuItem(
-                  value: 'lock',
-                  child: Row(
-                    children: [
-                      Icon(Icons.lock_outline_rounded, size: 18),
-                      SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Kunci Sesi (Biometrik)',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              const PopupMenuItem(
-                value: 'logout',
-                child: Row(
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.logout_rounded, size: 18),
-                    SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Keluar & Hapus Sesi',
-                        overflow: TextOverflow.ellipsis,
+                    Text(
+                      currentHeader.$1,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    Text(
+                      currentHeader.$2,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -434,69 +384,162 @@ class _StaffShellState extends State<StaffShell> {
               ),
             ],
           ),
-        ],
-      ),
-      body: IndexedStack(
-        index: _tabIndex,
-        children: [
-          DashboardScreen(
-            key: _dashboardKey,
-            controller: widget.controller,
-            onNavigateTab: _navigateTab,
-            onOpenReceiveCash: _openReceiveCashSheet,
-            onQuickReconcile: _quickReconcile,
-          ),
-          CustomersScreen(
-            key: _customersKey,
-            controller: widget.controller,
-            onDataLoaded: (pkgs, routers) {
-              _packages = pkgs;
-              _routers = routers;
-            },
-          ),
-          MikrotikScreen(
-            key: _mikrotikKey,
-            controller: widget.controller,
-          ),
-          OpsScreen(
-            key: _opsKey,
-            controller: widget.controller,
-            onOpenReceiveCash: _openReceiveCashSheet,
-          ),
-        ],
-      ),
-      floatingActionButton: showOnboardFab
-          ? FloatingActionButton.extended(
-              onPressed: _openOnboardingSheet,
-              icon: const Icon(Icons.person_add_alt_1_rounded),
-              label: const Text('Pelanggan'),
-            )
-          : null,
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard_rounded),
-            label: 'Beranda',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.people_outline_rounded),
-            selectedIcon: Icon(Icons.people_rounded),
-            label: 'Pelanggan',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.router_outlined),
-            selectedIcon: Icon(Icons.router_rounded),
-            label: 'MikroTik',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.receipt_long_outlined),
-            selectedIcon: Icon(Icons.receipt_long_rounded),
-            label: 'Billing',
-          ),
-        ],
+          actions: [
+            IconButton.filledTonal(
+              onPressed: _openQuickSearch,
+              icon: const Icon(Icons.search_rounded),
+              tooltip: 'Quick Search',
+            ),
+            const SizedBox(width: 4),
+            IconButton.filledTonal(
+              onPressed: widget.controller.toggleThemeMode,
+              icon: Icon(
+                widget.controller.themeMode == ThemeMode.dark
+                    ? Icons.light_mode_rounded
+                    : Icons.dark_mode_rounded,
+              ),
+              tooltip: 'Tema Light/Dark',
+            ),
+            PopupMenuButton<String>(
+              icon: const Icon(Icons.more_vert_rounded),
+              onSelected: (action) async {
+                if (action == 'toggle_biometric') {
+                  final next = !widget.controller.biometricEnabled;
+                  final msg = await widget.controller.setBiometricEnabled(next);
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(msg)));
+                } else if (action == 'lock') {
+                  widget.controller.lockWithBiometric();
+                } else if (action == 'logout') {
+                  await widget.controller.logout();
+                }
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  enabled: false,
+                  child: Text(
+                    '${user.name} (${user.roleLabel})',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                const PopupMenuDivider(),
+                if (widget.controller.canUseBiometrics)
+                  PopupMenuItem(
+                    value: 'toggle_biometric',
+                    child: Row(
+                      children: [
+                        const Icon(Icons.fingerprint_rounded, size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.controller.biometricEnabled
+                                ? 'Nonaktifkan Biometrik'
+                                : 'Aktifkan Login Biometrik',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (widget.controller.biometricEnabled &&
+                    widget.controller.canUseBiometrics)
+                  const PopupMenuItem(
+                    value: 'lock',
+                    child: Row(
+                      children: [
+                        Icon(Icons.lock_outline_rounded, size: 18),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Kunci Sesi (Biometrik)',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                const PopupMenuItem(
+                  value: 'logout',
+                  child: Row(
+                    children: [
+                      Icon(Icons.logout_rounded, size: 18),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Keluar & Hapus Sesi',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        body: IndexedStack(
+          index: _tabIndex,
+          children: [
+            DashboardScreen(
+              key: _dashboardKey,
+              controller: widget.controller,
+              onNavigateTab: _navigateTab,
+              onOpenReceiveCash: _openReceiveCashSheet,
+              onQuickReconcile: _quickReconcile,
+            ),
+            CustomersScreen(
+              key: _customersKey,
+              controller: widget.controller,
+              onDataLoaded: (pkgs, routers) {
+                _packages = pkgs;
+                _routers = routers;
+              },
+            ),
+            MikrotikScreen(
+              key: _mikrotikKey,
+              controller: widget.controller,
+            ),
+            OpsScreen(
+              key: _opsKey,
+              controller: widget.controller,
+              onOpenReceiveCash: _openReceiveCashSheet,
+            ),
+          ],
+        ),
+        floatingActionButton: showOnboardFab
+            ? FloatingActionButton.extended(
+                onPressed: _openOnboardingSheet,
+                icon: const Icon(Icons.person_add_alt_1_rounded),
+                label: const Text('Pelanggan'),
+              )
+            : null,
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _tabIndex,
+          onDestinationSelected: (idx) => _navigateTab(idx),
+          destinations: const [
+            NavigationDestination(
+              icon: Icon(Icons.dashboard_outlined),
+              selectedIcon: Icon(Icons.dashboard_rounded),
+              label: 'Beranda',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.people_outline_rounded),
+              selectedIcon: Icon(Icons.people_rounded),
+              label: 'Pelanggan',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.router_outlined),
+              selectedIcon: Icon(Icons.router_rounded),
+              label: 'MikroTik',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.receipt_long_outlined),
+              selectedIcon: Icon(Icons.receipt_long_rounded),
+              label: 'Billing',
+            ),
+          ],
+        ),
       ),
     );
   }

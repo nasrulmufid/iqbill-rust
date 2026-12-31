@@ -30,6 +30,15 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant LoginScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller.hasSavedServerUrl &&
+        _serverController.text != widget.controller.savedServerUrl) {
+      _serverController.text = widget.controller.savedServerUrl;
+    }
+  }
+
+  @override
   void dispose() {
     _serverController.dispose();
     _identifierController.dispose();
@@ -37,15 +46,27 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  String? _validateServerUrl(String? val) {
+    final v = (val ?? '').trim();
+    if (v.isEmpty || (!v.startsWith('http://') && !v.startsWith('https://'))) {
+      return 'Masukkan URL http:// atau https:// yang valid';
+    }
+    return null;
+  }
+
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
+    final serverUrl = widget.controller.hasSavedServerUrl
+        ? widget.controller.savedServerUrl
+        : _serverController.text;
+
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       await widget.controller.login(
-        serverUrl: _serverController.text,
+        serverUrl: serverUrl,
         identifier: _identifierController.text,
         password: _passwordController.text,
         enableBiometric:
@@ -79,12 +100,64 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  Future<void> _openEditServerDialog() async {
+    final dialogFormKey = GlobalKey<FormState>();
+    final ctrl = TextEditingController(text: widget.controller.savedServerUrl);
+
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Ubah URL Server'),
+        content: Form(
+          key: dialogFormKey,
+          child: TextFormField(
+            controller: ctrl,
+            autofocus: true,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: 'URL Server IQ Bill',
+              hintText: 'https://billing.isp.id',
+              prefixIcon: Icon(Icons.dns_rounded),
+            ),
+            validator: _validateServerUrl,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (dialogFormKey.currentState!.validate()) {
+                Navigator.of(ctx).pop(ctrl.text.trim());
+              }
+            },
+            child: const Text('Simpan'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+
+    if (updated != null && updated.isNotEmpty) {
+      await widget.controller.saveServerUrl(updated);
+      _serverController.text = widget.controller.savedServerUrl;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('URL server disimpan di perangkat.')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final locked = widget.controller.lockedSession;
     final showBiometricCard = widget.controller.canQuickLoginWithBiometric;
+    final hasSavedUrl = widget.controller.hasSavedServerUrl;
 
     return Scaffold(
       body: SafeArea(
@@ -101,20 +174,13 @@ class _LoginScreenState extends State<LoginScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Container(
-                          width: 56,
-                          height: 56,
-                          decoration: BoxDecoration(
-                            color: scheme.primary,
-                            borderRadius: BorderRadius.circular(18),
-                          ),
-                          alignment: Alignment.center,
-                          child: Text(
-                            'IQ',
-                            style: textTheme.titleLarge?.copyWith(
-                              color: scheme.onPrimary,
-                              fontWeight: FontWeight.w800,
-                            ),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(18),
+                          child: Image.asset(
+                            'assets/images/iqbill-logo.png',
+                            width: 56,
+                            height: 56,
+                            fit: BoxFit.cover,
                           ),
                         ),
                         IconButton.filledTonal(
@@ -173,7 +239,8 @@ class _LoginScreenState extends State<LoginScreen> {
                                 const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
                                       Text(
                                         'Login Cepat Biometrik',
@@ -217,25 +284,72 @@ class _LoginScreenState extends State<LoginScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            TextFormField(
-                              controller: _serverController,
-                              keyboardType: TextInputType.url,
-                              decoration: const InputDecoration(
-                                labelText: 'URL Server IQ Bill',
-                                hintText: 'https://billing.isp.id',
-                                prefixIcon: Icon(Icons.dns_rounded),
+                            if (!hasSavedUrl) ...[
+                              TextFormField(
+                                controller: _serverController,
+                                keyboardType: TextInputType.url,
+                                textInputAction: TextInputAction.next,
+                                decoration: const InputDecoration(
+                                  labelText: 'URL Server IQ Bill',
+                                  hintText: 'https://billing.isp.id',
+                                  helperText:
+                                      'Diisi sekali saja, otomatis tersimpan di perangkat',
+                                  prefixIcon: Icon(Icons.dns_rounded),
+                                ),
+                                validator: _validateServerUrl,
                               ),
-                              validator: (val) {
-                                final v = (val ?? '').trim();
-                                if (v.isEmpty ||
-                                    (!v.startsWith('http://') &&
-                                        !v.startsWith('https://'))) {
-                                  return 'Masukkan URL http:// atau https:// yang valid';
-                                }
-                                return null;
-                              },
-                            ),
-                            const SizedBox(height: 14),
+                              const SizedBox(height: 14),
+                            ] else ...[
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: scheme.surfaceContainerHighest
+                                      .withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.dns_rounded,
+                                      size: 18,
+                                      color: scheme.primary,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        widget.controller.savedServerUrl,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                    TextButton(
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      onPressed: _loading
+                                          ? null
+                                          : _openEditServerDialog,
+                                      child: const Text('Ubah'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                            ],
                             TextFormField(
                               controller: _identifierController,
                               keyboardType: TextInputType.emailAddress,

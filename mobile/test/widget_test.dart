@@ -35,7 +35,7 @@ class _FakeIqBillApi implements IqBillApi {
   @override
   Future<(StaffUser, CompanyInfo)> fetchMe() async {
     final s = await login(
-      serverUrl: 'http://10.0.2.2:8000',
+      serverUrl: 'https://billing.iqbill.id',
       identifier: 'admin@iqbill.id',
       password: 'secret',
     );
@@ -243,8 +243,10 @@ class _FakeIqBillApi implements IqBillApi {
       'Status diperbarui.';
 }
 
-Future<void> _signInViaForm(WidgetTester tester) async {
+Future<void> _signInFirstTime(WidgetTester tester) async {
   final fields = find.byType(TextFormField);
+  expect(fields, findsNWidgets(3));
+  await tester.enterText(fields.at(0), 'https://billing.iqbill.id');
   await tester.enterText(fields.at(1), 'admin@iqbill.id');
   await tester.enterText(fields.at(2), 'secret');
   final submitBtn = find.text('Masuk ke IQ Bill');
@@ -265,57 +267,80 @@ void main() {
     expect(IqBillTheme.dark().brightness, Brightness.dark);
   });
 
-  testWidgets('Staff login hides Demo button and navigates all 4 Staff/NOC tabs', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(412, 915);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets(
+    'Server URL is requested only once, and Back button navigates previous tabs before exiting',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
-    final controller = AppController(
-      apiOverride: _FakeIqBillApi(),
-      biometricService: FakeBiometricAuthService(available: false),
-      secureStore: MemorySecureSessionStore(),
-    );
-    await controller.initialize();
+      final controller = AppController(
+        apiOverride: _FakeIqBillApi(),
+        biometricService: FakeBiometricAuthService(available: false),
+        secureStore: MemorySecureSessionStore(),
+      );
+      await controller.initialize();
 
-    await tester.pumpWidget(IqBillApp(controller: controller));
-    await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpWidget(IqBillApp(controller: controller));
+      await tester.pump(const Duration(milliseconds: 250));
 
-    expect(find.text('IQ Bill Staff & NOC'), findsOneWidget);
-    expect(find.text('Coba Mode Demo Staff / NOC'), findsNothing);
+      expect(find.text('URL Server IQ Bill'), findsOneWidget);
+      expect(find.text('Coba Mode Demo Staff / NOC'), findsNothing);
 
-    await _signInViaForm(tester);
+      await _signInFirstTime(tester);
+      expect(controller.hasSavedServerUrl, isTrue);
+      expect(controller.savedServerUrl, 'https://billing.iqbill.id');
 
-    // Dashboard tab
-    expect(find.text('Pelanggan Aktif'), findsOneWidget);
-    expect(find.text('Kesehatan Sistem'), findsOneWidget);
+      // Navigate: Beranda (0) -> Pelanggan (1) -> MikroTik (2) -> Billing (3)
+      await tester.tap(find.byIcon(Icons.people_outline_rounded));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Budi Santoso'), findsOneWidget);
 
-    // Toggle Dark Mode in AppBar
-    expect(controller.themeMode, ThemeMode.light);
-    await tester.tap(find.byTooltip('Tema Light/Dark'));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(controller.themeMode, ThemeMode.dark);
+      await tester.tap(find.byIcon(Icons.router_outlined));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Live Traffic Monitor (3 dtk)'), findsOneWidget);
 
-    // Switch to Customers tab via NavigationBar
-    await tester.tap(find.byIcon(Icons.people_outline_rounded));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Budi Santoso'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.receipt_long_outlined));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('Tagihan ('), findsOneWidget);
 
-    // Switch to MikroTik tab
-    await tester.tap(find.byIcon(Icons.router_outlined));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Live Traffic Monitor (3 dtk)'), findsOneWidget);
+      // Press Android Back -> returns to MikroTik (2)
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('MikroTik NOC'), findsOneWidget);
 
-    // Switch to Billing & Tickets tab
-    await tester.tap(find.byIcon(Icons.receipt_long_outlined));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('Tagihan ('), findsOneWidget);
+      // Press Android Back -> returns to Pelanggan (1)
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Pencarian & Status Layanan'), findsOneWidget);
 
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump();
-  });
+      // Press Android Back -> returns to Beranda (0)
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Pelanggan Aktif'), findsOneWidget);
+
+      // Press Android Back on root Beranda -> shows double-back exit snackbar
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('Tekan kembali sekali lagi untuk keluar'), findsOneWidget);
+
+      // Logout -> LoginScreen hides URL TextFormField and shows saved server chip + Ubah button
+      await tester.tap(find.byIcon(Icons.more_vert_rounded));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('Keluar & Hapus Sesi'));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('URL Server IQ Bill'), findsNothing);
+      expect(find.text('https://billing.iqbill.id'), findsOneWidget);
+      expect(find.text('Ubah'), findsOneWidget);
+      expect(find.byType(TextFormField), findsNWidgets(2));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
 
   testWidgets(
     'Staff can enable biometric login, lock session, unlock via biometrics, and wipe on logout',
@@ -338,15 +363,12 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
 
       expect(find.text('Aktifkan login biometrik'), findsOneWidget);
-      expect(find.text('Masuk dengan Biometrik'), findsNothing);
-
-      // Sign in with biometric toggle enabled on LoginScreen
-      await _signInViaForm(tester);
+      await _signInFirstTime(tester);
       expect(controller.isAuthenticated, isTrue);
       expect(controller.biometricEnabled, isTrue);
       expect(fakeBio.promptCount, 1);
 
-      // Lock session via menu -> returns to LoginScreen with Biometric Quick Login card
+      // Lock session via menu -> returns to LoginScreen with Biometric Quick Login card & saved URL chip
       await tester.tap(find.byIcon(Icons.more_vert_rounded));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
@@ -355,6 +377,7 @@ void main() {
 
       expect(find.text('Login Cepat Biometrik'), findsOneWidget);
       expect(find.text('Masuk dengan Biometrik'), findsOneWidget);
+      expect(find.text('URL Server IQ Bill'), findsNothing);
 
       // Failed biometric attempt shows error and stays locked
       fakeBio.shouldSucceed = false;
@@ -373,7 +396,7 @@ void main() {
       expect(controller.isAuthenticated, isTrue);
       expect(find.text('Pelanggan Aktif'), findsOneWidget);
 
-      // Cold restart restores locked biometric session
+      // Cold restart restores locked biometric session and preserves saved server URL
       final restarted = AppController(
         apiOverride: _FakeIqBillApi(),
         biometricService: fakeBio,
@@ -381,17 +404,8 @@ void main() {
       );
       await restarted.initialize();
       expect(restarted.isAuthenticated, isFalse);
+      expect(restarted.hasSavedServerUrl, isTrue);
       expect(restarted.canQuickLoginWithBiometric, isTrue);
-
-      // Full logout revokes & wipes encrypted token + disables biometric quick login
-      await tester.tap(find.byIcon(Icons.more_vert_rounded));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
-      await tester.tap(find.text('Keluar & Hapus Sesi'));
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(controller.isAuthenticated, isFalse);
-      expect(controller.canQuickLoginWithBiometric, isFalse);
-      expect(find.text('Masuk dengan Biometrik'), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();

@@ -31,7 +31,8 @@ class AppController extends ChangeNotifier {
   ThemeMode _themeMode = ThemeMode.light;
   AuthSession? _session;
   AuthSession? _lockedSession;
-  String _savedServerUrl = 'http://10.0.2.2:8000';
+  String _savedServerUrl = '';
+  bool _hasSavedServerUrl = false;
   bool _initialized = false;
   bool _canUseBiometrics = false;
   bool _biometricEnabled = false;
@@ -40,6 +41,7 @@ class AppController extends ChangeNotifier {
   AuthSession? get session => _session;
   AuthSession? get lockedSession => _lockedSession;
   String get savedServerUrl => _savedServerUrl;
+  bool get hasSavedServerUrl => _hasSavedServerUrl;
   bool get initialized => _initialized;
   bool get isAuthenticated => _session != null;
   bool get canUseBiometrics => _canUseBiometrics;
@@ -50,6 +52,14 @@ class AppController extends ChangeNotifier {
   IqBillApi get api =>
       apiOverride ?? _activeApi ?? HttpIqBillApi(baseUrl: _savedServerUrl);
 
+  static String _normalizeUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.endsWith('/')) {
+      return trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
   Future<void> initialize() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -58,8 +68,9 @@ class AppController extends ChangeNotifier {
       if (theme == 'light') _themeMode = ThemeMode.light;
 
       final savedUrl = prefs.getString(_kServerUrl);
-      if (savedUrl != null && savedUrl.isNotEmpty) {
-        _savedServerUrl = savedUrl;
+      if (savedUrl != null && savedUrl.trim().isNotEmpty) {
+        _savedServerUrl = _normalizeUrl(savedUrl);
+        _hasSavedServerUrl = true;
       }
 
       _canUseBiometrics = await _biometricService.isAvailable();
@@ -78,7 +89,10 @@ class AppController extends ChangeNotifier {
       final userRaw = prefs.getString(_kUserJson);
       final companyRaw = prefs.getString(_kCompanyJson);
 
-      if (token != null && token.isNotEmpty && userRaw != null) {
+      if (token != null &&
+          token.isNotEmpty &&
+          userRaw != null &&
+          _hasSavedServerUrl) {
         final user =
             StaffUser.fromJson(jsonDecode(userRaw) as Map<String, dynamic>);
         final company = companyRaw != null
@@ -110,6 +124,18 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> saveServerUrl(String url) async {
+    final normalized = _normalizeUrl(url);
+    if (normalized.isEmpty) return;
+    _savedServerUrl = normalized;
+    _hasSavedServerUrl = true;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kServerUrl, normalized);
+    } catch (_) {}
+  }
+
   Future<void> toggleThemeMode() async {
     _themeMode =
         _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
@@ -129,16 +155,18 @@ class AppController extends ChangeNotifier {
     required String password,
     bool enableBiometric = false,
   }) async {
-    final client = apiOverride ?? HttpIqBillApi(baseUrl: serverUrl);
+    final normalizedUrl = _normalizeUrl(serverUrl);
+    final client = apiOverride ?? HttpIqBillApi(baseUrl: normalizedUrl);
     final session = await client.login(
-      serverUrl: serverUrl,
+      serverUrl: normalizedUrl,
       identifier: identifier,
       password: password,
     );
     _activeApi = client;
     _session = session;
     _lockedSession = null;
-    _savedServerUrl = session.serverUrl;
+    _savedServerUrl = _normalizeUrl(session.serverUrl);
+    _hasSavedServerUrl = true;
 
     await _persistSession(session);
 
@@ -200,7 +228,6 @@ class AppController extends ChangeNotifier {
   }
 
   /// Enables or disables biometric login from StaffShell settings.
-  /// Returns a user-facing status message.
   Future<String> setBiometricEnabled(bool enabled) async {
     if (enabled) {
       final available = await _biometricService.isAvailable();
@@ -254,7 +281,7 @@ class AppController extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       await _secureStore.write(_kToken, session.token);
-      await prefs.setString(_kServerUrl, session.serverUrl);
+      await prefs.setString(_kServerUrl, _normalizeUrl(session.serverUrl));
       await prefs.setString(_kUserJson, jsonEncode(session.user.toJson()));
       await prefs.setString(_kCompanyJson, jsonEncode(session.company.toJson()));
     } catch (_) {}
@@ -280,6 +307,7 @@ class AppController extends ChangeNotifier {
       await prefs.remove(_kUserJson);
       await prefs.remove(_kCompanyJson);
       await prefs.setBool(_kBiometricEnabled, false);
+      // Intentionally preserve _kServerUrl so staff don't re-enter it on next login.
     } catch (_) {}
   }
 }
