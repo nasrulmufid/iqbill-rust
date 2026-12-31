@@ -283,7 +283,7 @@ class _StaffShellState extends State<StaffShell> {
     final user = session.user;
 
     final titles = [
-      (session.company.name, '${user.roleLabel}${session.isDemo ? ' • Demo' : ''}'),
+      (session.company.name, user.roleLabel),
       ('Pelanggan', 'Pencarian & Status Layanan'),
       ('MikroTik NOC', 'PPPoE & Live Traffic'),
       ('Billing & Tiket', 'Kasir & Helpdesk'),

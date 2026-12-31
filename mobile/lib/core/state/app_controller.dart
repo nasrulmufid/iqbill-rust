@@ -20,7 +20,6 @@ class AppController extends ChangeNotifier {
   static const _kToken = 'iqbill_auth_token';
   static const _kUserJson = 'iqbill_auth_user';
   static const _kCompanyJson = 'iqbill_auth_company';
-  static const _kIsDemo = 'iqbill_auth_is_demo';
   static const _kThemeMode = 'iqbill_theme_mode';
   static const _kBiometricEnabled = 'iqbill_biometric_enabled';
 
@@ -66,7 +65,6 @@ class AppController extends ChangeNotifier {
       _canUseBiometrics = await _biometricService.isAvailable();
       _biometricEnabled = prefs.getBool(_kBiometricEnabled) ?? false;
 
-      // Read token from encrypted Keystore storage (fall back to legacy prefs if migrating).
       var token = await _secureStore.read(_kToken);
       if (token == null || token.isEmpty) {
         final legacyToken = prefs.getString(_kToken);
@@ -79,7 +77,6 @@ class AppController extends ChangeNotifier {
 
       final userRaw = prefs.getString(_kUserJson);
       final companyRaw = prefs.getString(_kCompanyJson);
-      final isDemo = prefs.getBool(_kIsDemo) ?? false;
 
       if (token != null && token.isNotEmpty && userRaw != null) {
         final user =
@@ -94,16 +91,14 @@ class AppController extends ChangeNotifier {
           user: user,
           company: company,
           serverUrl: _savedServerUrl,
-          isDemo: isDemo,
         );
 
         if (_biometricEnabled && _canUseBiometrics) {
           _lockedSession = restored;
           _session = null;
         } else {
-          _activeApi = isDemo
-              ? (apiOverride ?? DemoIqBillApi())
-              : HttpIqBillApi(baseUrl: _savedServerUrl, token: token);
+          _activeApi = apiOverride ??
+              HttpIqBillApi(baseUrl: _savedServerUrl, token: token);
           _session = restored;
         }
       }
@@ -160,32 +155,6 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> enterDemoMode({bool enableBiometric = false}) async {
-    final demoApi = apiOverride ?? DemoIqBillApi();
-    final session = await demoApi.login(
-      serverUrl: 'demo://offline',
-      identifier: 'demo',
-      password: 'demo',
-    );
-    _activeApi = demoApi;
-    _session = session;
-    _lockedSession = null;
-
-    await _persistSession(session);
-
-    if (enableBiometric && _canUseBiometrics) {
-      final bioResult = await _biometricService.authenticate(
-        reason: 'Verifikasi biometrik untuk mengaktifkan login cepat IQ Bill',
-      );
-      if (bioResult.authenticated) {
-        _biometricEnabled = true;
-        await _persistBiometricFlag(true);
-      }
-    }
-
-    notifyListeners();
-  }
-
   /// Unlocks a previously saved encrypted session via Android BiometricPrompt.
   /// Returns null on success, or a human-readable error message on failure.
   Future<String?> loginWithBiometrics() async {
@@ -200,14 +169,6 @@ class AppController extends ChangeNotifier {
     if (!result.authenticated) {
       if (result.canceled) return null;
       return result.errorMessage ?? 'Autentikasi biometrik dibatalkan.';
-    }
-
-    if (candidate.isDemo) {
-      _activeApi = apiOverride ?? DemoIqBillApi();
-      _session = candidate;
-      _lockedSession = null;
-      notifyListeners();
-      return null;
     }
 
     final client = apiOverride ??
@@ -296,7 +257,6 @@ class AppController extends ChangeNotifier {
       await prefs.setString(_kServerUrl, session.serverUrl);
       await prefs.setString(_kUserJson, jsonEncode(session.user.toJson()));
       await prefs.setString(_kCompanyJson, jsonEncode(session.company.toJson()));
-      await prefs.setBool(_kIsDemo, session.isDemo);
     } catch (_) {}
   }
 
@@ -319,7 +279,6 @@ class AppController extends ChangeNotifier {
       await prefs.remove(_kToken);
       await prefs.remove(_kUserJson);
       await prefs.remove(_kCompanyJson);
-      await prefs.remove(_kIsDemo);
       await prefs.setBool(_kBiometricEnabled, false);
     } catch (_) {}
   }

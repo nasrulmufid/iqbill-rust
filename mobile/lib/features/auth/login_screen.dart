@@ -79,20 +79,6 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _startDemo() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      await widget.controller.enterDemoMode();
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -345,12 +331,6 @@ class _LoginScreenState extends State<LoginScreen> {
                           ],
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 14),
-                    OutlinedButton.icon(
-                      onPressed: _loading ? null : _startDemo,
-                      icon: const Icon(Icons.explore_outlined),
-                      label: const Text('Coba Mode Demo Staff / NOC'),
                     ),
                   ],
                 ),

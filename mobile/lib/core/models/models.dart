@@ -79,14 +79,12 @@ class AuthSession {
     required this.user,
     required this.company,
     required this.serverUrl,
-    this.isDemo = false,
   });
 
   final String token;
   final StaffUser user;
   final CompanyInfo company;
   final String serverUrl;
-  final bool isDemo;
 }
 
 class MonthlyRevenuePoint {

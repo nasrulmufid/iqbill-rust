@@ -52,14 +52,6 @@ class _OnboardCustomerSheetState extends State<OnboardCustomerSheet> {
   Future<void> _captureGps() async {
     setState(() => _capturingGps = true);
     try {
-      if (widget.controller.session?.isDemo == true) {
-        setState(() {
-          _latitude = '-6.915422';
-          _longitude = '107.612904';
-        });
-        return;
-      }
-
       var permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
