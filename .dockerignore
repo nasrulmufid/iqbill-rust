@@ -11,6 +11,10 @@
 iqbill
 iqbill/**
 
+# Mobile Flutter monorepo app (built separately for Android)
+mobile
+mobile/**
+
 # Build artifacts & local dependencies
 target
 node_modules
